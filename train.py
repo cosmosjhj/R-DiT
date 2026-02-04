@@ -189,10 +189,11 @@ def evaluate_fid_is(model, diffusion, device, image_size, num_classes,
         }
         
         print(f"Evaluation Results: {metrics}")
-        
-    except Exception as e:
-        print(f"Evaluation failed: {e}")
+    except subprocess.CalledProcessError as e:
+        print("Evaluation failed. Full evaluator output:\n")
+        print(e.output.decode(errors="replace"))
         metrics = None
+        import pdb; pdb.set_trace()
     finally:
         # Cleanup
         if os.path.exists(sample_path):
