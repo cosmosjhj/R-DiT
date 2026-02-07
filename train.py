@@ -127,7 +127,7 @@ def center_crop_arr(pil_image, image_size):
 
 @torch.no_grad()
 def evaluate_fid_is(model, diffusion, device, image_size, num_classes, 
-                    num_samples=1024, max_recursion_steps=1, hidden_state_recursion=False):
+                    num_samples=1024, max_recursion_steps=1, hidden_state_recursion=False, recur_start=0.0, recur_end=1.0):
     """
     Generates images, saves to NPZ, and runs the external TF-based evaluator.
     """
@@ -147,7 +147,12 @@ def evaluate_fid_is(model, diffusion, device, image_size, num_classes,
         y = torch.randint(0, num_classes, (n,), device=device)
         
         # Pass recursion depth to the sampling logic
-        model_kwargs = dict(y=y, max_recursion_steps=max_recursion_steps, hidden_state_recursion=hidden_state_recursion)
+        model_kwargs = dict(y=y, 
+                            max_recursion_steps=max_recursion_steps, 
+                            hidden_state_recursion=hidden_state_recursion,
+                            recur_start=recur_start,
+                            recur_end=recur_end,
+                        )
         
         # Diffusion Sampling
         samples = diffusion.p_sample_loop(
@@ -189,11 +194,10 @@ def evaluate_fid_is(model, diffusion, device, image_size, num_classes,
         }
         
         print(f"Evaluation Results: {metrics}")
-    except subprocess.CalledProcessError as e:
-        print("Evaluation failed. Full evaluator output:\n")
-        print(e.output.decode(errors="replace"))
+        
+    except Exception as e:
+        print(f"Evaluation failed: {e}")
         metrics = None
-        import pdb; pdb.set_trace()
     finally:
         # Cleanup
         if os.path.exists(sample_path):
@@ -223,7 +227,6 @@ def main(args):
     print(f"Starting rank={rank}, seed={seed}, world_size={dist.get_world_size()}.")
     
     dataset_name = 'cifar10'
-    wandb_name = args.wandb_name if hasattr(args, 'wandb_name') else f"{dataset_name}-DiT-{args.model}-recur{args.max_recursion_steps}-lambda{args.recursive_weight}"
 
     # Setup an experiment folder:
     if rank == 0:
@@ -270,10 +273,10 @@ def main(args):
     requires_grad(ema, False)
     model = DDP(model.to(device), device_ids=[rank])
     diffusion = create_diffusion(timestep_respacing="",
-                                 predict_xstart=True,
+                                 predict_xstart=True,   # x0 prediction is ensured!
                                  rescale_learned_sigmas=False,
                                  diffusion_steps=1000,
-                                 )  # default: 1000 steps, linear noise schedule
+                            )  # default: 1000 steps, linear noise schedule
     if dataset_name == 'imagenet':
         vae = AutoencoderKL.from_pretrained(f"stabilityai/sd-vae-ft-{args.vae}").to(device)
     elif dataset_name == 'cifar10':
@@ -351,12 +354,18 @@ def main(args):
                     # Map input images to latent space + normalize latents:
                     x = vae.encode(x).latent_dist.sample().mul_(0.18215)
             t = torch.randint(0, diffusion.num_timesteps, (x.shape[0],), device=device)
-            max_recursion_steps = args.max_recursion_steps
-            recursive_weight = args.recursive_weight
-            model_kwargs = dict(y=y, max_recursion_steps=max_recursion_steps, recursive_weight=recursive_weight)
+            
+            model_kwargs = dict(y=y, 
+                                max_recursion_steps=args.max_recursion_steps, 
+                                recursive_weight=args.recursive_weight, 
+                                hidden_state_recursion=args.hidden_state_recursion,
+                                recur_start=args.recur_start,
+                                recur_end=args.recur_end,
+                                )
             opt.zero_grad()
             loss_dict = diffusion.training_losses(model, x, t, model_kwargs)
             loss = loss_dict["loss"].mean()
+            loss.backward()
             grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
             update_ema(ema, model.module)
@@ -379,7 +388,7 @@ def main(args):
                 logger.info(f"(step={train_steps:07d}), Train Loss: {avg_loss:.4f}, Train Steps/Sec: {steps_per_sec:.2f}")
                 if rank == 0 and wandb.run is not None:
                     metrics_to_log = {
-                        "train/loss": loss_dict["loss"].item(),
+                        "train/loss": loss.item(),
                         "train/grad_norm": grad_norm.item(),
                         "epoch": epoch,
                     }
@@ -424,7 +433,9 @@ def main(args):
                         num_classes=args.num_classes,
                         num_samples=1024, # Use >2k for more stable Precision/Recall
                         max_recursion_steps=args.max_recursion_steps,
-                        hidden_state_recursion=args.hidden_state_recursion
+                        hidden_state_recursion=args.hidden_state_recursion,
+                        recur_start=args.recur_start,
+                        recur_end=args.recur_end,
                     )
 
                     if metrics is not None and wandb.run is not None:
@@ -488,5 +499,9 @@ if __name__ == "__main__":
     parser.add_argument("--max-recursion-steps", type=int, default=1)
     parser.add_argument("--recursive-weight", type=float, default=1.0)
     parser.add_argument("--hidden-state-recursion", type=str2bool, default=False)
+    parser.add_argument("--recur-start", type=float, default=0.0,
+                    help="Fraction of transformer depth to start recursion pass at (k>=1).")
+    parser.add_argument("--recur-end", type=float, default=1.0,
+                        help="Fraction of transformer depth to end recursion pass at (k>=1).")
     args = parser.parse_args()
     main(args)

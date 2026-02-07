@@ -159,6 +159,8 @@ def main(args):
                 hidden_state_recursion=args.hidden_state_recursion,
                 cutoff_time_up=args.cutoff_time_up,
                 cutoff_time_low=args.cutoff_time_low,
+                recur_start=args.recur_start,
+                recur_end=args.recur_end,
             )
             sample_fn = model.forward_with_cfg
         else:
@@ -169,6 +171,8 @@ def main(args):
                 hidden_state_recursion=args.hidden_state_recursion,
                 cutoff_time_up=args.cutoff_time_up,
                 cutoff_time_low=args.cutoff_time_low,
+                recur_start=args.recur_start,
+                recur_end=args.recur_end,
             )
             sample_fn = model.forward
 
@@ -243,5 +247,7 @@ if __name__ == "__main__":
     parser.add_argument("--exp_name", type=str, default="a")
     parser.add_argument("--use-ddim", type=str2bool, help="Use DDIM sampler instead of DDPM")
     parser.add_argument("--ddim-eta", type=float, default=0.0, help="DDIM eta parameter (0.0 for deterministic)")
+    parser.add_argument("--recur-start", type=float, default=0.0)
+    parser.add_argument("--recur-end", type=float, default=1.0)
     args = parser.parse_args()
     main(args)

@@ -802,7 +802,10 @@ class GaussianDiffusion:
         
         recursive_weight = model_kwargs.get("recursive_weight", 1.0)
         max_depth = model_kwargs.get("max_recursion_steps", 1)
-        hidden_state_recursion = model_kwargs.get("hidden_state_recursion", False)
+        hidden_state_recursion = model_kwargs.get(
+            "hidden_state_recursion",
+            getattr(model, "hidden_state_recursion", False)
+        )
         
         # # STOCHASTIC DEPTH (The Fire Drill)
         # if limit_depth > 1:
@@ -811,7 +814,7 @@ class GaussianDiffusion:
         #     current_batch_depth = 1
         
         x_t = self.q_sample(x_start, t, noise=noise)
-        log_loss = 0.0
+        total_loss = 0.0
         prev_pred_x0 = None
         prev_hidden = None  
         phase_losses = {}
@@ -834,11 +837,11 @@ class GaussianDiffusion:
                 # model_input = clean_prev + jitter
                 if hidden_state_recursion:
                     model_input = x_t
-                    # h_input = prev_hidden.detach()
                     h_input = prev_hidden
                 else:
-                    model_input = prev_pred_x0.clamp(-1, 1).detach()
+                    model_input = prev_pred_x0.clamp(-1, 1)
                     h_input = None
+                
             model_output, current_hidden = model(model_input, t, **current_kwargs, hidden_state=h_input)
                           
             # === MODE: DENOISER (Predicting Noise/Epsilon) ===
@@ -849,29 +852,23 @@ class GaussianDiffusion:
                 }[self.model_mean_type]
             step_loss = mean_flat((target - model_output) ** 2)
             # step_loss = recursive_weight * mean_flat((model_output - x_start) ** 2)
+            total_loss = total_loss + step_loss
             
             phase_losses[f"loss_k{k}"] = step_loss.mean().item()
-           
-            # stepwise truncated backprop - seems not working for hidden_recursion 
-            # (step_loss.mean() / max_depth).backward()
-
-            # Update log and prep for next pass
-            # log_loss += step_loss.mean().item()
-            with th.no_grad():
-                prev_hidden = current_hidden
-                if k == 0 and self.model_mean_type == ModelMeanType.EPSILON:
-                    import pdb; pdb.set_trace()
-                    print('you are not supposed to use this!')
-                    prev_pred_x0 = self._predict_xstart_from_eps(x_t, t, model_output)
-                else:
-                    prev_pred_x0 = model_output
-                if prev_pred_x0 is not None:
-                    prev_pred_x0 = prev_pred_x0.clamp(-1.0, 1.0)
         
-        step_loss.mean().backward()
-        log_loss = step_loss.mean().item()
+            prev_hidden = current_hidden
+            if k == 0 and self.model_mean_type == ModelMeanType.EPSILON:
+                import pdb; pdb.set_trace()
+                print('you are not supposed to use this!')
+                prev_pred_x0 = self._predict_xstart_from_eps(x_t, t, model_output)
+            else:
+                prev_pred_x0 = model_output
+            if prev_pred_x0 is not None:
+                prev_pred_x0 = prev_pred_x0.clamp(-1.0, 1.0)
+        
+        final_loss = (total_loss / max_depth)
             
-        return {"loss": th.tensor(log_loss, device=t.device, requires_grad=False), "phase_losses": phase_losses}
+        return {"loss": final_loss, "phase_losses": phase_losses}
 
     def _prior_bpd(self, x_start):
         """

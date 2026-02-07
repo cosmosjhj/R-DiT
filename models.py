@@ -237,7 +237,7 @@ class DiT(nn.Module):
         imgs = x.reshape(shape=(x.shape[0], c, h * p, h * p))
         return imgs
 
-    def forward(self, x, t, y, k=None, hidden_state=None):
+    def forward(self, x, t, y, k=None, hidden_state=None, recur_start=0.0, recur_end=1.0):
         """
         Forward pass of DiT.
         x: (N, C, H, W) tensor of spatial inputs (images or latent representations of images)
@@ -245,24 +245,37 @@ class DiT(nn.Module):
         y: (N,) tensor of class labels
         """
 
-        k = torch.zeros_like(t, dtype=torch.long)
         t_emb = self.t_embedder(t, k)              # (N, D)
-        y_emb = self.y_embedder(y, self.training) # (N, D)
-        c = t_emb + y_emb               # (N, D)
+        y_emb = self.y_embedder(y, self.training)  # (N, D)
+        c = t_emb + y_emb                          # (N, D)
+        
+        x_tokens = self.x_embedder(x) + self.pos_embed
 
-        if hidden_state is not None and self.hidden_state_recursion:
-            x =  self.norm_recur(hidden_state)
+        n = len(self.blocks)
+        s = int(round(n * recur_start))
+        e = int(round(n * recur_end))
+
+        if hidden_state is None or (not self.hidden_state_recursion):
+            x = x_tokens
+            for block in self.blocks:
+                x = block(x, c)
+            raw_hidden = x
+            x = self.final_layer(x, c)
+            x = self.unpatchify(x)
+            return x, raw_hidden
         else:
-            x = self.x_embedder(x) + self.pos_embed
-            
-        for block in self.blocks:
-            x = block(x, c)
-            
-        raw_hidden = x 
-        x = self.final_layer(x, c) 
+            x = self.norm_recur(hidden_state)
+            # Optional: if you want a tiny anchor from current x_t tokens even in recursion
+            # x_tokens = self.x_embedder(x_noisy) + self.pos_embed
+            # x = x + 0.1 * x_tokens
+            for block in self.blocks[s:e]:
+                x = block(x, c)
+
+        raw_hidden = x
+        x = self.final_layer(x, c)
         x = self.unpatchify(x)
         
-        return x, raw_hidden 
+        return x, raw_hidden
         
 
     # def forward(self, x, t, y, k=None):
@@ -285,14 +298,20 @@ class DiT(nn.Module):
     #     x = self.unpatchify(x)                   # (N, out_channels, H, W)
     #     return x
 
-    def forward_with_cfg(self, x, t, y, cfg_scale, k=None, hidden_state=None):
+    def forward_with_cfg(self, x, t, y, cfg_scale, k=None, hidden_state=None, **kwargs):
         """
         Forward pass of DiT, but also batches the unconditional forward pass for classifier-free guidance.
         """
         # https://github.com/openai/glide-text2im/blob/main/notebooks/text2im.ipynb
         half = x[: len(x) // 2]
         combined = torch.cat([half, half], dim=0)
-        model_out, new_hidden = self.forward(combined, t, y, k, hidden_state)
+        
+        model_out, new_hidden = self.forward(
+            combined, t, y,
+            k=k,
+            hidden_state=hidden_state,
+            **kwargs
+        )
         # For exact reproducibility reasons, we apply classifier-free guidance on only
         # three channels by default. The standard approach to cfg applies it to all channels.
         # This can be done by uncommenting the following line and commenting-out the line following that.
@@ -415,6 +434,6 @@ DiT_models = {
     'DiT-L/2':  DiT_L_2,   'DiT-L/4':  DiT_L_4,   'DiT-L/8':  DiT_L_8,
     'DiT-B/2':  DiT_B_2,   'DiT-B/4':  DiT_B_4,   'DiT-B/8':  DiT_B_8,
     'DiT-S/2':  DiT_S_2,   'DiT-S/4':  DiT_S_4,   'DiT-S/8':  DiT_S_8,
-    'DiT_SS_2': DiT_SS_2,  'DiT_SS_4': DiT_SS_2,  'DiT_SS_8': DiT_SS_8,
-    'DiT_SL_2': DiT_SL_2,
+    'DiT-SS/2': DiT_SS_2,  'DiT-SS/4': DiT_SS_2,  'DiT-SS/8': DiT_SS_8,
+    'DiT-SL/2': DiT_SL_2,
 }
