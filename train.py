@@ -174,12 +174,27 @@ def evaluate_fid_is(model, diffusion, device, image_size, num_classes,
     
     sample_path = f"temp_samples_k{max_recursion_steps}_{int(time())}.npz"
     np.savez(sample_path, arr_0=all_samples)
-    
+
     # 2. Define Reference path (Ensure you have created this file!)
     ref_path = "data/cifar10_train.npz" 
     
     # 3. Call External Evaluator
     # print("Launching TensorFlow Evaluator...")
+
+    # try:
+    #     cmd = ["python", "evaluations/evaluator.py", ref_path, sample_path]
+    #     # Change check_output to run with capture_output=True to see the error
+    #     result = subprocess.run(cmd, capture_output=True, text=True)
+        
+    #     if result.returncode != 0:
+    #         print("--- EVALUATOR STDOUT ---")
+    #         print(result.stdout)
+    #         print("--- EVALUATOR STDERR ---")
+    #         print(result.stderr) # This will show the actual Python error
+    #         raise Exception(f"Evaluator exited with code {result.returncode}")
+
+    #     output_text = result.stdout
+
     try:
         cmd = ["python", "evaluations/evaluator.py", ref_path, sample_path]
         result = subprocess.check_output(cmd, stderr=subprocess.STDOUT).decode()
