@@ -3,3 +3,5 @@
 /wandb/
 data/
 classify_image_graph_def.pb
+/pretrained_models/
+/eval_tmp/
