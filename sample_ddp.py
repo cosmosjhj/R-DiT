@@ -68,7 +68,7 @@ def main(args):
     torch.cuda.set_device(device)
     print(f"Starting rank={rank}, seed={seed}, world_size={dist.get_world_size()}.")
     
-    dataset_name = 'cifar10'
+    dataset_name = args.data_name
 
     if args.ckpt is None:
         assert args.model == "DiT-XL/2", "Only DiT-XL/2 models are available for auto-download."
@@ -81,7 +81,10 @@ def main(args):
         latent_size = args.image_size // 8
         model = DiT_models[args.model](
             input_size=latent_size,
-            num_classes=args.num_classes
+            num_classes=args.num_classes,
+            learn_sigma=False,
+            max_recursion_steps=args.max_recursion_steps,
+            hidden_state_recursion=args.hidden_state_recursion,
         ).to(device)
     elif dataset_name == 'cifar10':
         latent_size = args.image_size    
@@ -117,11 +120,6 @@ def main(args):
     assert args.cfg_scale >= 1.0, "In almost all cases, cfg_scale be >= 1.0"
     using_cfg = args.cfg_scale > 1.0
 
-    # Create folder to save samples:
-    # model_string_name = args.model.replace("/", "-")
-    # ckpt_string_name = os.path.basename(args.ckpt).replace(".pt", "") if args.ckpt else "pretrained"
-    # folder_name = f"{model_string_name}-{ckpt_string_name}-size-{args.image_size}-vae-{args.vae}-" \
-    #               f"cfg-{args.cfg_scale}-seed-{args.global_seed}"
     sample_folder_dir = f"{args.sample_dir}/{args.exp_name}"
     if rank == 0:
         os.makedirs(sample_folder_dir, exist_ok=True)
@@ -231,6 +229,7 @@ if __name__ == "__main__":
     parser.add_argument("--per-proc-batch-size", type=int, default=32)
     parser.add_argument("--num-fid-samples", type=int, default=50_000)
     parser.add_argument("--image-size", type=int, choices=[32, 64, 256, 512], default=32)
+    parser.add_argument("--data-name", type=str, default="cifar10")
     parser.add_argument("--num-classes", type=int, default=1000)
     parser.add_argument("--cfg-scale",  type=float, default=1.5)
     parser.add_argument("--num-sampling-steps", type=int, default=250)
