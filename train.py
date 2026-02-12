@@ -324,7 +324,7 @@ def main(args):
         logger = create_logger(experiment_dir)
         logger.info(f"Experiment directory created at {experiment_dir}")
         wandb.init(
-            project="DiT-CIFAR10-Recursive",  # Change this to your project name
+            project=project_name,  # Change this to your project name
             name=final_wandb_name, 
             config=vars(args)
         )

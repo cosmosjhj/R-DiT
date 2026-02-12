@@ -23,6 +23,8 @@ from PIL import Image
 import numpy as np
 import math
 import argparse
+import matplotlib.pyplot as plt
+from matplotlib.colors import LogNorm
 
 def str2bool(v):
     if isinstance(v, bool):
@@ -50,6 +52,67 @@ def create_npz_from_sample_folder(sample_dir, num=50_000):
     print(f"Saved .npz file to {npz_path} [shape={samples.shape}].")
     return npz_path
 
+def plot_full_hidden_evolution(trajectory, save_path):
+    """
+    Trajectory shape: [T, L, B, 256, 1152]
+    T: Timesteps, L: Layers, B: Batch
+    """
+    T, L, B, S, D = trajectory.shape
+    velocity = np.zeros((L, T))
+    
+    print(f"Analyzing {T} timesteps across {L} layers...")
+    
+    for t in tqdm(range(T), desc="Calculating Layer Deltas"):
+        for l in range(1, L):
+            # Difference between current layer and previous layer
+            # [B, 256, 1152]
+            diff = trajectory[t, l] - trajectory[t, l-1]
+            
+            # Frobenius norm averaged over the batch
+            # We use float() to ensure precision during the norm calculation
+            v = torch.norm(diff.float(), p='fro', dim=(1, 2)).mean().item()
+            velocity[l, t] = v
+
+    # --- Print Full Average Values for ICML Tables ---
+    print("\n" + "="*60)
+    print(f"{'Layer Index':<12} | {'Avg Frobenius Delta (Velocity)':<25}")
+    print("-" * 60)
+    layer_averages = velocity.mean(axis=1) 
+    for l, val in enumerate(layer_averages):
+        # Layer 0 is the input embedding (delta is 0)
+        print(f"Block {l:02d}     | {val:.10f}")
+    print("="*60 + "\n")
+
+    # --- Robust Visualization ---
+    plt.figure(figsize=(15, 8))
+    
+    # Handle zeros for LogNorm: find the smallest non-zero value or use epsilon
+    non_zero_vals = velocity[velocity > 0]
+    if len(non_zero_vals) > 0:
+        v_min = non_zero_vals.min()
+        v_max = velocity.max()
+    else:
+        v_min, v_max = 1e-8, 1e-1 # Fallback if data is all zero
+        print("[Warning] All velocity values are zero. Check if model blocks are identical.")
+
+    # We use the 'magma' colormap which is perceptually uniform for scientific papers
+    im = plt.imshow(velocity, aspect='auto', cmap='magma', origin='lower',
+                    extent=[0, T, 0, L],
+                    norm=LogNorm(vmin=max(v_min, 1e-9), vmax=v_max))
+    
+    plt.colorbar(im, label='Transformation Magnitude (Log Frobenius Norm)')
+    plt.xlabel('Diffusion Timestep (t) [Progress: Noise $\\rightarrow$ Clean]')
+    plt.ylabel('Transformer Block Index')
+    plt.title('Layer-wise Information Transformation across Diffusion Trajectory')
+    
+    # Add a visual divider for the 3 main phases of diffusion
+    plt.axvline(x=T//3, color='white', linestyle=':', alpha=0.5)
+    plt.axvline(x=2*T//3, color='white', linestyle=':', alpha=0.5)
+    
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=300)
+    print(f"Full-state heatmap successfully saved to {save_path}")
+    
 def main(args):
     """
     Run sampling.
@@ -82,9 +145,10 @@ def main(args):
         model = DiT_models[args.model](
             input_size=latent_size,
             num_classes=args.num_classes,
-            learn_sigma=False,
+            learn_sigma=True,
             max_recursion_steps=args.max_recursion_steps,
             hidden_state_recursion=args.hidden_state_recursion,
+            do_analysis=args.do_hidden_trajectory_analysis,
         ).to(device)
     elif dataset_name == 'cifar10':
         latent_size = args.image_size    
@@ -110,7 +174,8 @@ def main(args):
     model.eval() 
     diffusion = create_diffusion(
                 timestep_respacing=str(args.num_sampling_steps),
-                predict_xstart=True,
+                predict_xstart=False,
+                learn_sigma=True,
                 rescale_learned_sigmas=False,
                 )
     if dataset_name == 'imagenet':
@@ -140,7 +205,7 @@ def main(args):
     pbar = range(iterations)
     pbar = tqdm(pbar) if rank == 0 else pbar
     total = 0
-    for _ in pbar:
+    for i_batch, _ in enumerate(pbar):
         # Sample inputs:
         z = torch.randn(n, model.in_channels, latent_size, latent_size, device=device)
         y = torch.randint(0, args.num_classes, (n,), device=device)
@@ -159,6 +224,7 @@ def main(args):
                 cutoff_time_low=args.cutoff_time_low,
                 recur_start=args.recur_start,
                 recur_end=args.recur_end,
+                do_hidden_trajectory_analysis=args.do_hidden_trajectory_analysis,
             )
             sample_fn = model.forward_with_cfg
         else:
@@ -171,6 +237,7 @@ def main(args):
                 cutoff_time_low=args.cutoff_time_low,
                 recur_start=args.recur_start,
                 recur_end=args.recur_end,
+                do_hidden_trajectory_analysis=args.do_hidden_trajectory_analysis,
             )
             sample_fn = model.forward
 
@@ -178,7 +245,7 @@ def main(args):
         # Sample images:
         
         if args.use_ddim:
-            samples = diffusion.ddim_sample_loop(
+            out = diffusion.ddim_sample_loop(
                 sample_fn, 
                 z.shape, 
                 z, 
@@ -198,6 +265,32 @@ def main(args):
                 progress=show_progress, 
                 device=device
             )
+        if args.do_hidden_trajectory_analysis:
+            if i_batch == 0 and rank == 0:
+                # 1. Reach into the deepest level: Stack the layers for every recursion/timestep
+                # trajectory is [T][K][L] -> We want [T, K, L, B, S, D]
+            
+                time_stack = []
+                for recursion_list in out["full_trajectory"]:
+                    # recursion_list is [K][L]
+                    k_stack = []
+                    for layer_list in recursion_list:
+                        # layer_list is [L]
+                        k_stack.append(torch.stack(layer_list)) # Stacks layers into [L, B, S, D]
+                    time_stack.append(torch.stack(k_stack)) # Stacks recursions into [K, L, B, S, D]
+                
+                # 2. Final stack for Timesteps
+                full_traj = torch.stack(time_stack).cpu() # [T, K, L, B, S, D]
+                
+                # 3. For your current fixed-recursion analysis (K=1), 
+                # we squeeze out the recursion dimension to get [T, L, B, S, D]
+                full_traj = full_traj.squeeze(1) 
+                
+                print(f"Captured trajectory with shape: {full_traj.shape}")
+                plot_full_hidden_evolution(full_traj, f"{sample_folder_dir}/full_layer_heatmap.png")
+
+        # Extract the samples for the standard FID workflow
+        samples = out["sample"]
             
         if using_cfg:
             samples, _ = samples.chunk(2, dim=0)  # Remove null class samples
@@ -248,5 +341,6 @@ if __name__ == "__main__":
     parser.add_argument("--ddim-eta", type=float, default=0.0, help="DDIM eta parameter (0.0 for deterministic)")
     parser.add_argument("--recur-start", type=float, default=0.0)
     parser.add_argument("--recur-end", type=float, default=1.0)
+    parser.add_argument("--do-hidden-trajectory-analysis", type=bool, default=False)
     args = parser.parse_args()
     main(args)

@@ -282,6 +282,9 @@ class GaussianDiffusion:
         
         prev_pred_xstart = None
         prev_hidden = None
+        
+        do_analysis = model_kwargs.get("do_hidden_trajectory_analysis", False)
+        hidden_evolution_at_t = []
 
         # =========================================================
         #                 RECURSIVE INFERENCE LOOP
@@ -297,6 +300,7 @@ class GaussianDiffusion:
             step_kwargs.pop("cutoff_time_up", None) # Clean up
             step_kwargs.pop("cutoff_time_low", None) # Clean up
             step_kwargs["k"] = th.full_like(t, k, dtype=th.long) # Inject k
+            step_kwargs.pop("do_hidden_trajectory_analysis", None)
             
             if k == 0:
                 model_input = x
@@ -313,13 +317,10 @@ class GaussianDiffusion:
                     
             step_kwargs.pop("hidden_state_recursion", None) # Clean up
             model_output, current_hidden_state = model(model_input, t, **step_kwargs, hidden_state=h_input)
+            if do_analysis:
+                hidden_evolution_at_t.append(current_hidden_state)
             prev_hidden = current_hidden_state
-            # Handle Tuple Output
-            # if isinstance(model_output, tuple):
-            #     model_output, extra = model_output
-            # else:
-            #     extra = None
-    
+
             if self.model_var_type in [ModelVarType.LEARNED, ModelVarType.LEARNED_RANGE]:
                 assert model_output.shape == (B, C * 2, *x.shape[2:])
                 model_output, model_var_values = th.split(model_output, C, dim=1)
@@ -358,9 +359,6 @@ class GaussianDiffusion:
                 pred_xstart = process_xstart(model_output)
             else:
                 # If model predicts epsilon, convert to x_start
-                # NOTE: For k>0, if your training target was x_start, 
-                # you must treat model_output as x_start, not epsilon!
-                # Since we switched to predict_xstart=True, this block is safe.
                 pred_xstart = process_xstart(
                     self._predict_xstart_from_eps(x_t=x, t=t, eps=model_output)
                 )
@@ -374,7 +372,8 @@ class GaussianDiffusion:
             "variance": model_variance,
             "log_variance": model_log_variance,
             "pred_xstart": pred_xstart,
-            "extra": None,  # for time being (no variance training for now)
+            "extra": None,  # temporary,
+            "hidden_history": hidden_evolution_at_t,
         }
 
     def _predict_xstart_from_eps(self, x_t, t, eps):
@@ -620,7 +619,7 @@ class GaussianDiffusion:
             (t != 0).float().view(-1, *([1] * (len(x.shape) - 1)))
         )  # no noise when t == 0
         sample = mean_pred + nonzero_mask * sigma * noise
-        return {"sample": sample, "pred_xstart": out["pred_xstart"]}
+        return {"sample": sample, "pred_xstart": out["pred_xstart"], "hidden_history": out["hidden_history"]}
 
     def ddim_reverse_sample(
         self,
@@ -677,6 +676,8 @@ class GaussianDiffusion:
         Generate samples from the model using DDIM.
         Same usage as p_sample_loop().
         """
+        
+        do_hidden_trajectory_analysis = model_kwargs.get("do_hidden_trajectory_analysis", False)
         final = None
         for sample in self.ddim_sample_loop_progressive(
             model,
@@ -691,7 +692,11 @@ class GaussianDiffusion:
             eta=eta,
         ):
             final = sample
-        return final["sample"]
+        
+        if do_hidden_trajectory_analysis:
+            return final
+        else:
+            return final["sample"]
 
     def ddim_sample_loop_progressive(
         self,
@@ -725,12 +730,16 @@ class GaussianDiffusion:
             from tqdm.auto import tqdm
 
             indices = tqdm(indices)
-             
+        
         t_c_up = t_max * model_kwargs.get("cutoff_time_up", 2)
         t_c_low = t_max * model_kwargs.get("cutoff_time_low", -2)
         
         t_c_up = th.tensor([t_c_up] * shape[0], device=device) 
         t_c_low = th.tensor([t_c_low] * shape[0], device=device)
+        
+        full_hidden_trajectory = []
+        
+        do_hidden_trajectory_analysis = model_kwargs.get("do_hidden_trajectory_analysis", False)
         
         for i in indices:
             t = th.tensor([i] * shape[0], device=device)
@@ -747,6 +756,10 @@ class GaussianDiffusion:
                     model_kwargs=model_kwargs,
                     eta=eta,
                 )
+                if do_hidden_trajectory_analysis:
+                    full_hidden_trajectory.append(out["hidden_history"])
+                    out["full_trajectory"] = full_hidden_trajectory
+                
                 yield out
                 img = out["sample"]
 
@@ -859,7 +872,7 @@ class GaussianDiffusion:
             prev_hidden = current_hidden
             if k == 0 and self.model_mean_type == ModelMeanType.EPSILON:
                 import pdb; pdb.set_trace()
-                print('you are not supposed to use this!')
+                print('you are not supposed to use this!, T.B.U')
                 prev_pred_x0 = self._predict_xstart_from_eps(x_t, t, model_output)
             else:
                 prev_pred_x0 = model_output

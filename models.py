@@ -201,6 +201,7 @@ class DiT(nn.Module):
         learn_sigma=True,
         max_recursion_steps=1,
         hidden_state_recursion=False,
+        do_analysis=False,
     ):
         super().__init__()
         self.learn_sigma = learn_sigma
@@ -229,6 +230,7 @@ class DiT(nn.Module):
         self.hidden_state_recursion = hidden_state_recursion
         
         self.norm_recur = nn.LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6)
+        self.do_analysis = do_analysis
 
     def initialize_weights(self):
         # Initialize transformer layers:
@@ -300,15 +302,16 @@ class DiT(nn.Module):
         n = len(self.blocks)
         s = int(round(n * recur_start))
         e = int(round(n * recur_end))
+        
+        if self.do_analysis:
+            layer_history = []
 
         if hidden_state is None or (not self.hidden_state_recursion):
             x = x_tokens
             for block in self.blocks:
                 x = block(x, c)
-            raw_hidden = x
-            x = self.final_layer(x, c)
-            x = self.unpatchify(x)
-            return x, raw_hidden
+                if self.do_analysis:
+                    layer_history.append(x.detach().cpu())
         else:
             x = self.norm_recur(hidden_state)
             # Optional: if you want a tiny anchor from current x_t tokens even in recursion
@@ -316,12 +319,16 @@ class DiT(nn.Module):
             # x = x + 0.1 * x_tokens
             for block in self.blocks[s:e]:
                 x = block(x, c)
-
+                if self.do_analysis:
+                    layer_history.append(x.detach().cpu())
         raw_hidden = x
         x = self.final_layer(x, c)
         x = self.unpatchify(x)
         
-        return x, raw_hidden
+        if self.do_analysis == False:
+            return x, raw_hidden
+
+        return x, layer_history
         
 
     def forward_with_cfg(self, x, t, y, cfg_scale, k=None, hidden_state=None, **kwargs):
