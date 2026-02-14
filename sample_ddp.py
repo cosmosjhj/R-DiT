@@ -145,7 +145,7 @@ def main(args):
         model = DiT_models[args.model](
             input_size=latent_size,
             num_classes=args.num_classes,
-            learn_sigma=True,
+            learn_sigma=False,
             max_recursion_steps=args.max_recursion_steps,
             hidden_state_recursion=args.hidden_state_recursion,
             do_analysis=args.do_hidden_trajectory_analysis,
@@ -174,8 +174,8 @@ def main(args):
     model.eval() 
     diffusion = create_diffusion(
                 timestep_respacing=str(args.num_sampling_steps),
-                predict_xstart=False,
-                learn_sigma=True,
+                predict_xstart=True,
+                learn_sigma=False,
                 rescale_learned_sigmas=False,
                 )
     if dataset_name == 'imagenet':
