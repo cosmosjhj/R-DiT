@@ -878,8 +878,8 @@ class GaussianDiffusion:
                 prev_pred_x0 = model_output
             if prev_pred_x0 is not None:
                 prev_pred_x0 = prev_pred_x0.clamp(-1.0, 1.0)
-        
-        final_loss = (total_loss / max_depth)
+            if k == max_depth - 1:
+                final_loss = step_loss
             
         return {"loss": final_loss, "phase_losses": phase_losses}
 

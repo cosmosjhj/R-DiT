@@ -154,7 +154,7 @@ def evaluate_fid_is(model, diffusion, device, image_size, num_classes, ref_path,
                     hidden_state_recursion=False, 
                     recur_start=0.0, 
                     recur_end=1.0,
-                    eval_batch_size=128,
+                    eval_batch_size=32,
                     tmp_dir=None,):
     """
     Generates images, saves to NPZ, and runs the external TF-based evaluator.
