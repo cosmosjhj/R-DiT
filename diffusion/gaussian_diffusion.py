@@ -291,7 +291,7 @@ class GaussianDiffusion:
         # =========================================================
         
         # Designate recursion interval
-        if t[0] <= t_c_low[0] or t[0] > t_c_up[0]:  
+        if t[0] < t_c_low[0] or t[0] > t_c_up[0]:  
             max_depth = 1
         for k in range(max_depth):
             # Prepare Kwargs for this step
@@ -312,7 +312,7 @@ class GaussianDiffusion:
                     h_input = prev_hidden # No detach needed in inference
                 else:
                     # Fallback: Pixel-space recursion
-                    model_input = prev_pred_xstart.clamp(-1, 1)
+                    model_input = prev_pred_xstart
                     h_input = None
                     
             step_kwargs.pop("hidden_state_recursion", None) # Clean up
@@ -677,7 +677,6 @@ class GaussianDiffusion:
         Same usage as p_sample_loop().
         """
         
-        do_hidden_trajectory_analysis = model_kwargs.get("do_hidden_trajectory_analysis", False)
         final = None
         for sample in self.ddim_sample_loop_progressive(
             model,
@@ -693,10 +692,7 @@ class GaussianDiffusion:
         ):
             final = sample
         
-        if do_hidden_trajectory_analysis:
-            return final
-        else:
-            return final["sample"]
+        return final
 
     def ddim_sample_loop_progressive(
         self,
@@ -852,7 +848,7 @@ class GaussianDiffusion:
                     model_input = x_t
                     h_input = prev_hidden
                 else:
-                    model_input = prev_pred_x0.clamp(-1, 1)
+                    model_input = prev_pred_x0
                     h_input = None
                 
             model_output, current_hidden = model(model_input, t, **current_kwargs, hidden_state=h_input)

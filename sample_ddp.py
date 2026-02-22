@@ -174,10 +174,11 @@ def main(args):
     model.eval() 
     diffusion = create_diffusion(
                 timestep_respacing=str(args.num_sampling_steps),
-                predict_xstart=True,
+                predict_xstart=args.predict_xstart,
                 learn_sigma=False,
                 rescale_learned_sigmas=False,
                 )
+    
     if dataset_name == 'imagenet':
         vae = AutoencoderKL.from_pretrained(f"stabilityai/sd-vae-ft-{args.vae}").to(device)
     elif dataset_name == 'cifar10':
@@ -331,6 +332,7 @@ if __name__ == "__main__":
                         help="By default, use TF32 matmuls. This massively accelerates sampling on Ampere GPUs.")
     parser.add_argument("--ckpt", type=str, default=None,
                         help="Optional path to a DiT checkpoint (default: auto-download a pre-trained DiT-XL/2 model).")
+    parser.add_argument("--predict-xstart", type=bool, default=False, help="Whether DiT should predict x0 (denoised image) or eps (noise).")
     parser.add_argument("--max-recursion-steps", type=int, default=1)
     parser.add_argument("--recursive-weight", type=float, default=1.0)
     parser.add_argument("--hidden-state-recursion", type=str2bool, default=False)
@@ -341,6 +343,6 @@ if __name__ == "__main__":
     parser.add_argument("--ddim-eta", type=float, default=0.0, help="DDIM eta parameter (0.0 for deterministic)")
     parser.add_argument("--recur-start", type=float, default=0.0)
     parser.add_argument("--recur-end", type=float, default=1.0)
-    parser.add_argument("--do-hidden-trajectory-analysis", type=bool, default=False)
+    parser.add_argument("--do-hidden-trajectory-analysis", type=str2bool, default=False)
     args = parser.parse_args()
     main(args)

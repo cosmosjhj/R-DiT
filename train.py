@@ -276,6 +276,7 @@ def evaluate_fid_is(model, diffusion, device, image_size, num_classes, ref_path,
     dist.barrier()
     model.train()
     return metrics
+
 #################################################################################[]
 #                                  Training Loop                                #
 #################################################################################
@@ -318,7 +319,7 @@ def main(args):
         canonical_name = f"{experiment_index:03d}-{model_string_name}-recur{args.max_recursion_steps}-lambda{args.recursive_weight}"
         final_wandb_name = args.wandb_name if args.wandb_name else canonical_name
         
-        experiment_dir = f"{args.results_dir}/{experiment_index:03d}-{model_string_name}"  # Create an experiment folder
+        experiment_dir = f"{args.results_dir}/{experiment_index:03d}-{model_string_name}-{final_wandb_name}"  # Create an experiment folder
         checkpoint_dir = f"{experiment_dir}/checkpoints"  # Stores saved model checkpoints
         os.makedirs(checkpoint_dir, exist_ok=True)
         logger = create_logger(experiment_dir)
@@ -354,14 +355,14 @@ def main(args):
     ema = deepcopy(model).to(device)  # Create an EMA of the model for use after training
     requires_grad(ema, False)
     diffusion = create_diffusion(timestep_respacing="",
-                                predict_xstart=True,   # x0 prediction is ensured!
+                                predict_xstart=args.predict_xstart,   # x0 prediction is ensured!
                                 rescale_learned_sigmas=False,
                                 diffusion_steps=1000,
                         )  # default: 1000 steps, linear noise schedule
     
     eval_diffusion = create_diffusion(
         timestep_respacing="250", 
-        predict_xstart=True,
+        predict_xstart=args.predict_xstart,
         rescale_learned_sigmas=False,
         diffusion_steps=1000,
     )
@@ -452,7 +453,6 @@ def main(args):
             accelerator.backward(loss)
             opt.step()
             update_ema(ema, model)
-            
 
             # Log loss values:
             running_loss += loss.item()
@@ -588,6 +588,7 @@ if __name__ == "__main__":
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--log-every", type=int, default=100)
     parser.add_argument("--ckpt-every", type=int, default=50_000)
+    parser.add_argument("--predict-xstart", type=bool, default=False, help="Whether DiT should predict x0 (denoised image) or eps (noise).")
     parser.add_argument("--max-recursion-steps", type=int, default=1)
     parser.add_argument("--recursive-weight", type=float, default=1.0)
     parser.add_argument("--hidden-state-recursion", type=str2bool, default=False)
