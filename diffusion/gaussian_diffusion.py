@@ -12,6 +12,8 @@ import enum
 
 from .diffusion_utils import discretized_gaussian_log_likelihood, normal_kl
 
+import random
+
 
 def mean_flat(tensor):
     """
@@ -353,15 +355,12 @@ class GaussianDiffusion:
                 if clip_denoised:
                     return x_val.clamp(-1, 1)
                 return x_val
-            
-            is_predicting_x0 = (k > 0) or (self.model_mean_type == ModelMeanType.START_X)
-            if is_predicting_x0:
-                pred_xstart = process_xstart(model_output)
+
+            if self.model_mean_type == ModelMeanType.EPSILON:
+                pred_xstart = self._predict_xstart_from_eps(x_t=x, t=t, eps=model_output)
             else:
-                # If model predicts epsilon, convert to x_start
-                pred_xstart = process_xstart(
-                    self._predict_xstart_from_eps(x_t=x, t=t, eps=model_output)
-                )
+                pred_xstart = process_xstart(model_output)
+
             # Update estimate for next loop
             prev_pred_xstart = pred_xstart
 
@@ -810,17 +809,18 @@ class GaussianDiffusion:
             noise = th.randn_like(x_start)
         
         recursive_weight = model_kwargs.get("recursive_weight", 1.0)
+        stochastic_depth = model_kwargs.get("stochastic_depth", False)
         max_depth = model_kwargs.get("max_recursion_steps", 1)
         hidden_state_recursion = model_kwargs.get(
             "hidden_state_recursion",
             getattr(model, "hidden_state_recursion", False)
         )
         
-        # # STOCHASTIC DEPTH (The Fire Drill)
-        # if limit_depth > 1:
-        #     current_batch_depth = th.randint(1, limit_depth + 1, (1,)).item()
-        # else:
-        #     current_batch_depth = 1
+        # # STOCHASTIC DEPTH
+        if max_depth > 1 and stochastic_depth:
+            current_batch_depth = random.randint(1, max_depth)
+        else:
+            current_batch_depth = max_depth
         
         x_t = self.q_sample(x_start, t, noise=noise)
         total_loss = 0.0
@@ -828,14 +828,23 @@ class GaussianDiffusion:
         prev_hidden = None  
         phase_losses = {}
         
+        # Determine the weighting strategy for recursion phases
+        # A ladder (e.g., 0.5, 0.7, 1.0) keeps early exits valid 
+        # while prioritizing the "High Bar" potential of the final step.
+        
+        weights = [math.exp(k / max_depth) for k in range(current_batch_depth)]
+        weight_sum = sum(weights)
+
+        
         # ==============================================================
         #                  GENERALIZED RECURSIVE LOOP
         # ==============================================================
-        for k in range(max_depth):
+        for k in range(current_batch_depth):
             current_kwargs = model_kwargs.copy()
             current_kwargs.pop("recursive_weight", None)
             current_kwargs.pop("max_recursion_steps", None)
             current_kwargs.pop("hidden_state_recursion", None)
+            current_kwargs.pop("stochastic_depth", None)
             current_kwargs["k"] = th.full_like(t, k, dtype=th.long)
             
             if k == 0:
@@ -845,11 +854,9 @@ class GaussianDiffusion:
                 # jitter = th.randn_like(clean_prev) * 0.05 
                 # model_input = clean_prev + jitter
                 if hidden_state_recursion:
-                    model_input = x_t
-                    h_input = prev_hidden
+                    model_input, h_input = x_t, prev_hidden
                 else:
-                    model_input = prev_pred_x0
-                    h_input = None
+                    model_input, h_input = prev_pred_x0, None
                 
             model_output, current_hidden = model(model_input, t, **current_kwargs, hidden_state=h_input)
                           
@@ -859,26 +866,25 @@ class GaussianDiffusion:
                 ModelMeanType.START_X: x_start,
                 ModelMeanType.EPSILON: noise,
                 }[self.model_mean_type]
-            step_loss = mean_flat((target - model_output) ** 2)
-            # step_loss = recursive_weight * mean_flat((model_output - x_start) ** 2)
-            total_loss = total_loss + step_loss
             
+            step_loss = mean_flat((target - model_output) ** 2)
+            total_loss = total_loss + weights[k] * step_loss
             phase_losses[f"loss_k{k}"] = step_loss.mean().item()
         
             prev_hidden = current_hidden
-            if k == 0 and self.model_mean_type == ModelMeanType.EPSILON:
-                import pdb; pdb.set_trace()
-                print('you are not supposed to use this!, T.B.U')
+            if self.model_mean_type == ModelMeanType.EPSILON:
                 prev_pred_x0 = self._predict_xstart_from_eps(x_t, t, model_output)
             else:
                 prev_pred_x0 = model_output
-            if prev_pred_x0 is not None:
-                prev_pred_x0 = prev_pred_x0.clamp(-1.0, 1.0)
-            if k == max_depth - 1:
-                final_loss = step_loss
-            
-        return {"loss": final_loss, "phase_losses": phase_losses}
 
+            if k == current_batch_depth - 1:
+                final_loss = step_loss
+        
+        final_training_loss = total_loss / weight_sum        
+        
+        # final_loss: full recursion / final_training_loss: for early-exit 
+        return {"loss": final_training_loss, "phase_losses": phase_losses}
+    
     def _prior_bpd(self, x_start):
         """
         Get the prior KL term for the variational lower-bound, measured in

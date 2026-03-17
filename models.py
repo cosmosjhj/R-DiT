@@ -24,6 +24,57 @@ def modulate(x, shift, scale):
 #               Embedding Layers for Timesteps and Class Labels                 #
 #################################################################################
 
+# class TimestepEmbedder(nn.Module):
+#     """
+#     Embeds scalar timesteps into vector representations.
+#     """
+#     def __init__(self, 
+#                  hidden_size, 
+#                  t_frequency_embedding_size=256, 
+#                  k_frequency_embedding_size=128,
+#                  max_recursion_steps=1):
+#         super().__init__()
+
+#         self.t_frequency_embedding_size = t_frequency_embedding_size
+#         self.k_frequency_embedding_size = k_frequency_embedding_size
+#         self.max_recursion_steps = max_recursion_steps
+#         in_dim = t_frequency_embedding_size + k_frequency_embedding_size
+    
+#         self.mlp = nn.Sequential(
+#             nn.Linear(in_dim, hidden_size, bias=True),
+#             nn.SiLU(),
+#             nn.Linear(hidden_size, hidden_size, bias=True),
+#         )
+
+#     @staticmethod
+#     def sinusoidal_embedding(x, dim, max_period=10000):
+#         half = dim // 2
+#         freqs = torch.exp(
+#             -math.log(max_period) * torch.arange(start=0, end=half, dtype=torch.float32, device=x.device) / half
+#         )
+#         args = x[:, None].float() * freqs[None]
+#         emb = torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
+#         if dim % 2:
+#             emb = torch.cat([emb, torch.zeros_like(emb[:, :1])], dim=-1)
+#         return emb
+
+#     def forward(self, t, k):
+#         # diffusion timestep embedding
+#         t_emb = self.sinusoidal_embedding(t, self.t_frequency_embedding_size)
+
+#         # normalize recursion step to [0, 1]
+#         if self.max_recursion_steps > 1:
+#             k_float = k.float() / (self.max_recursion_steps - 1)
+#         else:
+#             k_float = torch.zeros_like(t, dtype=torch.float32)
+
+#         # recursion embedding
+#         k_emb = self.sinusoidal_embedding(k_float, self.k_frequency_embedding_size)
+
+#         joint = torch.cat([t_emb, k_emb], dim=-1)
+#         out = self.mlp(joint)
+#         return out
+    
 class TimestepEmbedder(nn.Module):
     """
     Embeds scalar timesteps into vector representations.
@@ -61,7 +112,6 @@ class TimestepEmbedder(nn.Module):
 
     def forward(self, t, k):
         t_freq = self.timestep_embedding(t, self.frequency_embedding_size)
-        # t_emb = self.mlp(t_freq)
         k_shift = self.k_shifter(k)
         t_emb = self.mlp(t_freq + k_shift)  # 2d time embedding
         return t_emb
@@ -212,10 +262,10 @@ class DiT(nn.Module):
 
         self.x_embedder = PatchEmbed(input_size, patch_size, in_channels, hidden_size, bias=True)
         if max_recursion_steps == 1:
-            self.t_embedder = OriginalTimestepEmbedder(hidden_size)
+            self.t_embedder = OriginalTimestepEmbedder(hidden_size=hidden_size)
             self.do_recursion = False
         else:
-            self.t_embedder = TimestepEmbedder(hidden_size, max_recursion_steps=max_recursion_steps)
+            self.t_embedder = TimestepEmbedder(hidden_size=hidden_size, max_recursion_steps=max_recursion_steps)
             self.do_recursion = True
         self.y_embedder = LabelEmbedder(num_classes, hidden_size, class_dropout_prob)
         num_patches = self.x_embedder.num_patches
@@ -226,10 +276,22 @@ class DiT(nn.Module):
             DiTBlock(hidden_size, num_heads, mlp_ratio=mlp_ratio) for _ in range(depth)
         ])
         self.final_layer = FinalLayer(hidden_size, patch_size, self.out_channels)
-        self.initialize_weights()
         self.hidden_state_recursion = hidden_state_recursion
-        
         self.norm_recur = nn.LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6)
+        # Ablation B
+        self.recur_modulation = nn.Sequential(
+            nn.SiLU(),
+            nn.Linear(hidden_size, 2 * hidden_size, bias=True)
+        )
+        # Added for ablation C
+        self.recur_delta_proj = nn.Linear(hidden_size, hidden_size, bias=True)
+        self.recur_step_gate = nn.Sequential(
+            nn.SiLU(),
+            nn.Linear(hidden_size, 1, bias=True)
+        )
+
+        self.initialize_weights()
+
         self.do_analysis = do_analysis
 
     def initialize_weights(self):
@@ -266,6 +328,17 @@ class DiT(nn.Module):
         nn.init.constant_(self.final_layer.adaLN_modulation[-1].bias, 0)
         nn.init.constant_(self.final_layer.linear.weight, 0)
         nn.init.constant_(self.final_layer.linear.bias, 0)
+        
+        # Ablation B
+        nn.init.constant_(self.recur_modulation[-1].weight, 0)
+        nn.init.constant_(self.recur_modulation[-1].bias, 0)
+        
+        # Ablation C
+        nn.init.constant_(self.recur_delta_proj.weight, 0)
+        nn.init.constant_(self.recur_delta_proj.bias, 0)
+
+        nn.init.constant_(self.recur_step_gate[-1].weight, 0)
+        nn.init.constant_(self.recur_step_gate[-1].bias, -2.0)
 
     def unpatchify(self, x):
         """
@@ -291,12 +364,11 @@ class DiT(nn.Module):
         """
 
         if self.do_recursion:
-            t_emb = self.t_embedder(t, k)              # (N, D)
+            t_emb = self.t_embedder(t, k)          # (N, D)
         else:
             t_emb = self.t_embedder(t)
         y_emb = self.y_embedder(y, self.training)  # (N, D)
         c = t_emb + y_emb                          # (N, D)
-        
         x_tokens = self.x_embedder(x) + self.pos_embed
 
         n = len(self.blocks)
@@ -313,14 +385,27 @@ class DiT(nn.Module):
                 if self.do_analysis:
                     layer_history.append(x.detach().cpu())
         else:
-            x = self.norm_recur(hidden_state)
-            # Optional: if you want a tiny anchor from current x_t tokens even in recursion
-            # x_tokens = self.x_embedder(x_noisy) + self.pos_embed
-            # x = x + 0.1 * x_tokens
+            h = hidden_state                                  # persistent recurrent state
+            # conditioned boundary
+            h_norm = self.norm_recur(h)
+            shift, scale = self.recur_modulation(c).chunk(2, dim=1)
+            # ------- Ablation B : ada-LN normalization ---------------
+            # x = modulate(h_norm, shift, scale)
+            # for block in self.blocks[s:e]:
+            #     x = block(x, c)
+            #     if self.do_analysis:
+            #         layer_history.append(x.detach().cpu())
+            # ------ Ablation C : controlled residual write, gating with delta -------------------
+            delta = modulate(h_norm, shift, scale)
             for block in self.blocks[s:e]:
-                x = block(x, c)
+                delta = block(delta, c)
                 if self.do_analysis:
-                    layer_history.append(x.detach().cpu())
+                    layer_history.append(delta.detach().cpu())
+            delta = self.recur_delta_proj(delta)
+            alpha = torch.sigmoid(self.recur_step_gate(c)).unsqueeze(1)  # (N,1,1)
+            # controlled residual write
+            x = h + alpha * delta
+                            
         raw_hidden = x
         x = self.final_layer(x, c)
         x = self.unpatchify(x)
@@ -450,8 +535,11 @@ def DiT_S_4(**kwargs):
 def DiT_S_8(**kwargs):
     return DiT(depth=12, hidden_size=384, patch_size=8, num_heads=6, **kwargs)
 
-def DiT_SS_2(**kwargs):
+def DiT_SS_384_2(**kwargs):
     return DiT(depth=6, hidden_size=384, patch_size=2, num_heads=6, **kwargs)
+
+def DiT_SS_768_2(**kwargs):
+    return DiT(depth=6, hidden_size=768, patch_size=2, num_heads=12, **kwargs)
 
 def DiT_SL_2(**kwargs):
     return DiT(depth=24, hidden_size=384, patch_size=2, num_heads=6, **kwargs)
@@ -467,6 +555,7 @@ DiT_models = {
     'DiT-L/2':  DiT_L_2,   'DiT-L/4':  DiT_L_4,   'DiT-L/8':  DiT_L_8,
     'DiT-B/2':  DiT_B_2,   'DiT-B/4':  DiT_B_4,   'DiT-B/8':  DiT_B_8,
     'DiT-S/2':  DiT_S_2,   'DiT-S/4':  DiT_S_4,   'DiT-S/8':  DiT_S_8,
-    'DiT-SS/2': DiT_SS_2,  'DiT-SS/4': DiT_SS_2,  'DiT-SS/8': DiT_SS_8,
-    'DiT-SL/2': DiT_SL_2,
+    'DiT-SS/2': DiT_SS_384_2,  'DiT-SS/4': DiT_SS_4,  'DiT-SS/8': DiT_SS_8,
+    'DiT-SL/2': DiT_SL_2,  'DiT-SS/2': DiT_SS_768_2,
 }
+ 

@@ -289,14 +289,13 @@ def main(args):
 
     kwargs = InitProcessGroupKwargs(timeout=timedelta(seconds=1800))
 
-        # Initialize Accelerator with the kwargs
+    # Initialize Accelerator with the kwargs
     accelerator = Accelerator(
         mixed_precision="bf16",
         kwargs_handlers=[kwargs]
     )
     set_seed(args.global_seed)
     device = accelerator.device
-    
     
     dataset_name = args.data_name
     if dataset_name == 'imagenet':
@@ -446,11 +445,14 @@ def main(args):
                                 hidden_state_recursion=args.hidden_state_recursion,
                                 recur_start=args.recur_start,
                                 recur_end=args.recur_end,
+                                stochastic_depth=args.stochastic_depth,
                                 )
             loss_dict = diffusion.training_losses(model, x, t, model_kwargs)
             loss = loss_dict["loss"].mean()
             opt.zero_grad()
             accelerator.backward(loss)
+            if accelerator.sync_gradients:
+                accelerator.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
             update_ema(ema, model)
 
@@ -588,7 +590,7 @@ if __name__ == "__main__":
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--log-every", type=int, default=100)
     parser.add_argument("--ckpt-every", type=int, default=50_000)
-    parser.add_argument("--predict-xstart", type=bool, default=False, help="Whether DiT should predict x0 (denoised image) or eps (noise).")
+    parser.add_argument("--predict-xstart", type=str2bool, default=False, help="Whether DiT should predict x0 (denoised image) or eps (noise).")
     parser.add_argument("--max-recursion-steps", type=int, default=1)
     parser.add_argument("--recursive-weight", type=float, default=1.0)
     parser.add_argument("--hidden-state-recursion", type=str2bool, default=False)
@@ -596,5 +598,6 @@ if __name__ == "__main__":
                     help="Fraction of transformer depth to start recursion pass at (k>=1).")
     parser.add_argument("--recur-end", type=float, default=1.0,
                         help="Fraction of transformer depth to end recursion pass at (k>=1).")
+    parser.add_argument("--stochastic-depth", type=str2bool, default=False, help="Whether to apply stochastic depth during training.")
     args = parser.parse_args()
     main(args)
