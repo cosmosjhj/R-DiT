@@ -355,7 +355,7 @@ class DiT(nn.Module):
         imgs = x.reshape(shape=(x.shape[0], c, h * p, h * p))
         return imgs
 
-    def forward(self, x, t, y, k=None, hidden_state=None, recur_start=0.0, recur_end=1.0):
+    def forward(self, x, t, y, k=None, hidden_state=None, last_recur=None, recur_start=0.0, recur_end=1.0):
         """
         Forward pass of DiT.
         x: (N, C, H, W) tensor of spatial inputs (images or latent representations of images)
@@ -363,24 +363,28 @@ class DiT(nn.Module):
         y: (N,) tensor of class labels
         """
 
+        # given input only for the first recursion step
+
+        n = len(self.blocks)
+        s = int(round(n * recur_start))
+        e = int(round(n * recur_end))
+
+        if x is not None:
+            # (N, D)
+            x_tokens = self.x_embedder(x) + self.pos_embed
+            if self.do_analysis:
+                layer_history = []
+        
         if self.do_recursion:
             t_emb = self.t_embedder(t, k)          # (N, D)
         else:
             t_emb = self.t_embedder(t)
         y_emb = self.y_embedder(y, self.training)  # (N, D)
-        c = t_emb + y_emb                          # (N, D)
-        x_tokens = self.x_embedder(x) + self.pos_embed
-
-        n = len(self.blocks)
-        s = int(round(n * recur_start))
-        e = int(round(n * recur_end))
-        
-        if self.do_analysis:
-            layer_history = []
+        c = t_emb + y_emb                          
 
         if hidden_state is None or (not self.hidden_state_recursion):
             x = x_tokens
-            for block in self.blocks:
+            for block in self.blocks[:e]:
                 x = block(x, c)
                 if self.do_analysis:
                     layer_history.append(x.detach().cpu())
@@ -405,16 +409,23 @@ class DiT(nn.Module):
             alpha = torch.sigmoid(self.recur_step_gate(c)).unsqueeze(1)  # (N,1,1)
             # controlled residual write
             x = h + alpha * delta
-                            
+    
         raw_hidden = x
-        x = self.final_layer(x, c)
-        x = self.unpatchify(x)
-        
+
+        if last_recur:
+            for block in self.blocks[e:]:
+                x = block(x, c)
+            if self.do_analysis:
+                layer_history.append(x.detach().cpu())
+            x = self.final_layer(x, c)
+            x = self.unpatchify(x)
+        else:
+            # Return dummy pixels or None to skip the heavy math
+            x = None
+
         if self.do_analysis == False:
             return x, raw_hidden
-
         return x, layer_history
-        
 
     def forward_with_cfg(self, x, t, y, cfg_scale, k=None, hidden_state=None, **kwargs):
         """
@@ -550,12 +561,18 @@ def DiT_SS_4(**kwargs):
 def DiT_SS_8(**kwargs):
     return DiT(depth=6, hidden_size=384, patch_size=8, num_heads=6, **kwargs)
 
+def DiT_SSS_384_2(**kwargs):
+    return DiT(depth=3, hidden_size=384, patch_size=2, num_heads=6, **kwargs)
+
+def DiT_SSS_768_2(**kwargs):
+    return DiT(depth=3, hidden_size=768, patch_size=2, num_heads=12, **kwargs)
+
 DiT_models = {
     'DiT-XL/2': DiT_XL_2,  'DiT-XL/4': DiT_XL_4,  'DiT-XL/8': DiT_XL_8,
     'DiT-L/2':  DiT_L_2,   'DiT-L/4':  DiT_L_4,   'DiT-L/8':  DiT_L_8,
     'DiT-B/2':  DiT_B_2,   'DiT-B/4':  DiT_B_4,   'DiT-B/8':  DiT_B_8,
     'DiT-S/2':  DiT_S_2,   'DiT-S/4':  DiT_S_4,   'DiT-S/8':  DiT_S_8,
-    'DiT-SS/2': DiT_SS_384_2,  'DiT-SS/4': DiT_SS_4,  'DiT-SS/8': DiT_SS_8,
-    'DiT-SL/2': DiT_SL_2,  'DiT-SS/2': DiT_SS_768_2,
+    'DiT-SS/384/2': DiT_SS_384_2,  'DiT-SS/4': DiT_SS_4,  'DiT-SS/8': DiT_SS_8,
+    'DiT-SL/2': DiT_SL_2,  'DiT-SS/768/2': DiT_SS_768_2, 'DiT-SSS/384/2': DiT_SSS_384_2,
+    'DiT-SSS/768/2': DiT_SSS_768_2
 }
- 

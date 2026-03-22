@@ -30,7 +30,7 @@ import argparse
 import logging
 
 from accelerate import Accelerator
-from accelerate.utils import set_seed, InitProcessGroupKwargs
+from accelerate.utils import set_seed, InitProcessGroupKwargs, DistributedDataParallelKwargs
 from models import DiT_models
 from diffusion import create_diffusion
 from diffusers.models import AutoencoderKL
@@ -286,6 +286,8 @@ def main(args):
     Trains a new DiT model.
     """
     assert torch.cuda.is_available(), "Training currently requires at least one GPU."
+
+    ddp_kwargs = DistributedDataParallelKwargs(find_unused_parameters=True)
 
     kwargs = InitProcessGroupKwargs(timeout=timedelta(seconds=1800))
 

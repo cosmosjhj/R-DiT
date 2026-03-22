@@ -7,8 +7,10 @@
 import math
 
 import numpy as np
+import contextlib
 import torch as th
 import enum
+import torch.nn.functional as F
 
 from .diffusion_utils import discretized_gaussian_log_likelihood, normal_kl
 
@@ -295,8 +297,10 @@ class GaussianDiffusion:
         # Designate recursion interval
         if t[0] < t_c_low[0] or t[0] > t_c_up[0]:  
             max_depth = 1
+
         for k in range(max_depth):
             # Prepare Kwargs for this step
+            last_recur = (k == max_depth-1)
             step_kwargs = model_kwargs.copy()
             step_kwargs.pop("max_recursion_steps", None) # Clean up
             step_kwargs.pop("cutoff_time_up", None) # Clean up
@@ -310,58 +314,61 @@ class GaussianDiffusion:
             else:
                 if hidden_state_recursion:
                     # Use original noisy x + Hidden Context
-                    model_input = x
+                    model_input = None
                     h_input = prev_hidden # No detach needed in inference
                 else:
                     # Fallback: Pixel-space recursion
                     model_input = prev_pred_xstart
                     h_input = None
-                    
             step_kwargs.pop("hidden_state_recursion", None) # Clean up
-            model_output, current_hidden_state = model(model_input, t, **step_kwargs, hidden_state=h_input)
+            model_output, current_hidden_state = model(model_input, t, **step_kwargs, hidden_state=h_input, last_recur=last_recur)
             if do_analysis:
                 hidden_evolution_at_t.append(current_hidden_state)
             prev_hidden = current_hidden_state
+    
+            if model_output is not None:
 
-            if self.model_var_type in [ModelVarType.LEARNED, ModelVarType.LEARNED_RANGE]:
-                assert model_output.shape == (B, C * 2, *x.shape[2:])
-                model_output, model_var_values = th.split(model_output, C, dim=1)
-                min_log = _extract_into_tensor(self.posterior_log_variance_clipped, t, x.shape)
-                max_log = _extract_into_tensor(np.log(self.betas), t, x.shape)
-                # The model_var_values is [-1, 1] for [min_var, max_var].
-                frac = (model_var_values + 1) / 2
-                model_log_variance = frac * max_log + (1 - frac) * min_log
-                model_variance = th.exp(model_log_variance)
+                if self.model_var_type in [ModelVarType.LEARNED, ModelVarType.LEARNED_RANGE]:
+                    assert model_output.shape == (B, C * 2, *x.shape[2:])
+                    model_output, model_var_values = th.split(model_output, C, dim=1)
+                    min_log = _extract_into_tensor(self.posterior_log_variance_clipped, t, x.shape)
+                    max_log = _extract_into_tensor(np.log(self.betas), t, x.shape)
+                    # The model_var_values is [-1, 1] for [min_var, max_var].
+                    frac = (model_var_values + 1) / 2
+                    model_log_variance = frac * max_log + (1 - frac) * min_log
+                    model_variance = th.exp(model_log_variance)
+                else:
+                    model_variance, model_log_variance = {
+                        # for fixedlarge, we set the initial (log-)variance like so
+                        # to get a better decoder log likelihood.
+                        ModelVarType.FIXED_LARGE: (
+                            np.append(self.posterior_variance[1], self.betas[1:]),
+                            np.log(np.append(self.posterior_variance[1], self.betas[1:])),
+                        ),
+                        ModelVarType.FIXED_SMALL: (
+                            self.posterior_variance,
+                            self.posterior_log_variance_clipped,
+                        ),
+                    }[self.model_var_type]
+                    model_variance = _extract_into_tensor(model_variance, t, x.shape)
+                    model_log_variance = _extract_into_tensor(model_log_variance, t, x.shape)
+
+                # Calculate x_start from output
+                def process_xstart(x_val):
+                    if denoised_fn is not None:
+                        x_val = denoised_fn(x_val)
+                    if clip_denoised:
+                        return x_val.clamp(-1, 1)
+                    return x_val
+
+                if self.model_mean_type == ModelMeanType.EPSILON:
+                    pred_xstart = self._predict_xstart_from_eps(x_t=x, t=t, eps=model_output)
+                else:
+                    pred_xstart = process_xstart(model_output)
+            # except last recursion, we don't predict final pixel values.
             else:
-                model_variance, model_log_variance = {
-                    # for fixedlarge, we set the initial (log-)variance like so
-                    # to get a better decoder log likelihood.
-                    ModelVarType.FIXED_LARGE: (
-                        np.append(self.posterior_variance[1], self.betas[1:]),
-                        np.log(np.append(self.posterior_variance[1], self.betas[1:])),
-                    ),
-                    ModelVarType.FIXED_SMALL: (
-                        self.posterior_variance,
-                        self.posterior_log_variance_clipped,
-                    ),
-                }[self.model_var_type]
-                model_variance = _extract_into_tensor(model_variance, t, x.shape)
-                model_log_variance = _extract_into_tensor(model_log_variance, t, x.shape)
+                pred_xstart = None
 
-            # Calculate x_start from output
-            def process_xstart(x_val):
-                if denoised_fn is not None:
-                    x_val = denoised_fn(x_val)
-                if clip_denoised:
-                    return x_val.clamp(-1, 1)
-                return x_val
-
-            if self.model_mean_type == ModelMeanType.EPSILON:
-                pred_xstart = self._predict_xstart_from_eps(x_t=x, t=t, eps=model_output)
-            else:
-                pred_xstart = process_xstart(model_output)
-
-            # Update estimate for next loop
             prev_pred_xstart = pred_xstart
 
         model_mean, _, _ = self.q_posterior_mean_variance(x_start=pred_xstart, x_t=x, t=t)
@@ -816,6 +823,10 @@ class GaussianDiffusion:
             getattr(model, "hidden_state_recursion", False)
         )
         
+        lambda_distill = model_kwargs.get("lambda_distill", 0.05)
+        distill_hidden = model_kwargs.get("distill_hidden", True)
+        # detach_between_recursions = model_kwargs.get("detach_between_recursions", False)
+
         # # STOCHASTIC DEPTH
         if max_depth > 1 and stochastic_depth:
             current_batch_depth = random.randint(1, max_depth)
@@ -823,18 +834,21 @@ class GaussianDiffusion:
             current_batch_depth = max_depth
         
         x_t = self.q_sample(x_start, t, noise=noise)
-        total_loss = 0.0
+
         prev_pred_x0 = None
-        prev_hidden = None  
+        prev_hidden = None
         phase_losses = {}
-        
-        # Determine the weighting strategy for recursion phases
-        # A ladder (e.g., 0.5, 0.7, 1.0) keeps early exits valid 
-        # while prioritizing the "High Bar" potential of the final step.
-        
+
+        student_hidden = None
+        teacher_hidden = None
+        student_output = None
+        teacher_output = None
+
+        final_loss = None
+        total_loss = 0.0
+
         weights = [math.exp(k / max_depth) for k in range(current_batch_depth)]
         weight_sum = sum(weights)
-
         
         # ==============================================================
         #                  GENERALIZED RECURSIVE LOOP
@@ -845,45 +859,76 @@ class GaussianDiffusion:
             current_kwargs.pop("max_recursion_steps", None)
             current_kwargs.pop("hidden_state_recursion", None)
             current_kwargs.pop("stochastic_depth", None)
+            current_kwargs.pop("lambda_distill", None)
+            current_kwargs.pop("distill_hidden", None)
             current_kwargs["k"] = th.full_like(t, k, dtype=th.long)
             
-            if k == 0:
+            if k == 0:   
                 model_input = x_t
                 h_input = None
             else:
                 # jitter = th.randn_like(clean_prev) * 0.05 
                 # model_input = clean_prev + jitter
                 if hidden_state_recursion:
-                    model_input, h_input = x_t, prev_hidden
+                    model_input, h_input = None, prev_hidden
                 else:
                     model_input, h_input = prev_pred_x0, None
-                
-            model_output, current_hidden = model(model_input, t, **current_kwargs, hidden_state=h_input)
+            
+            last_recur = (k == current_batch_depth - 1)
+            model_output, current_hidden = model(model_input, t, **current_kwargs, hidden_state=h_input, last_recur=last_recur)
+
+            if distill_hidden:
+                if k == 0:
+                    student_hidden = current_hidden 
+                if k == 1:
+                    teacher_hidden = current_hidden.detach()
                           
             # === MODE: DENOISER (Predicting Noise/Epsilon) ===
-            target = {
-                ModelMeanType.PREVIOUS_X: self.q_posterior_mean_variance(x_start=x_start, x_t=x_t, t=t)[0],
-                ModelMeanType.START_X: x_start,
-                ModelMeanType.EPSILON: noise,
-                }[self.model_mean_type]
-            
-            step_loss = mean_flat((target - model_output) ** 2)
-            total_loss = total_loss + weights[k] * step_loss
-            phase_losses[f"loss_k{k}"] = step_loss.mean().item()
-        
-            prev_hidden = current_hidden
-            if self.model_mean_type == ModelMeanType.EPSILON:
-                prev_pred_x0 = self._predict_xstart_from_eps(x_t, t, model_output)
+            if model_output is None:    # use this when track phase_loss or combined loss
+                phase_losses[f"loss_k{k}"] = 0.0
+                step_loss = 0.0
+                total_loss = total_loss + weights[k] * step_loss
             else:
-                prev_pred_x0 = model_output
-
-            if k == current_batch_depth - 1:
+                assert last_recur == True, 'model output should be calculated only in the last recursion!'
+                target = {
+                    ModelMeanType.PREVIOUS_X: self.q_posterior_mean_variance(x_start=x_start, x_t=x_t, t=t)[0],
+                    ModelMeanType.START_X: x_start,
+                    ModelMeanType.EPSILON: noise,
+                    }[self.model_mean_type]        
+                step_loss = mean_flat((target - model_output) ** 2)
+                phase_losses[f"loss_k{k}"] = step_loss.mean().item()
                 final_loss = step_loss
-        
-        final_training_loss = total_loss / weight_sum        
-        
-        # final_loss: full recursion / final_training_loss: for early-exit 
-        return {"loss": final_training_loss, "phase_losses": phase_losses}
+
+                if self.model_mean_type == ModelMeanType.EPSILON:
+                    prev_pred_x0 = self._predict_xstart_from_eps(x_t, t, model_output)
+                else:
+                    prev_pred_x0 = model_output                
+            
+            if hidden_state_recursion:
+                prev_hidden = current_hidden
+
+        # final_training_loss = total_loss / weight_sum   
+
+        distill_loss_hidden = th.zeros_like(final_loss)
+        if (
+            distill_hidden
+            and student_hidden is not None
+            and teacher_hidden is not None
+            and current_batch_depth > 1
+        ):
+            student_h = F.normalize(student_hidden, dim=-1)
+            teacher_h = F.normalize(teacher_hidden, dim=-1)
+            cos_sim = (student_h * teacher_h).sum(dim=-1) 
+            distill_loss_hidden = mean_flat(1.0 - cos_sim)
+
+        loss = final_loss + lambda_distill * distill_loss_hidden
+
+        return {
+            "loss": loss,
+            "final_loss": final_loss.detach(),
+            "distill_loss_hidden": distill_loss_hidden.detach(),
+            "phase_losses": phase_losses,
+        }
     
     def _prior_bpd(self, x_start):
         """
