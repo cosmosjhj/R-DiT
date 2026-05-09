@@ -36,21 +36,62 @@ def str2bool(v):
     else:
         raise argparse.ArgumentTypeError('Boolean value expected.')
     
-def create_npz_from_sample_folder(sample_dir, num=50_000):
+# def create_npz_from_sample_folder(sample_dir, num=50_000):
+#     """
+#     Builds a single .npz file from a folder of .png samples.
+#     """
+#     samples = []
+#     for i in tqdm(range(num), desc="Building .npz file from samples"):
+#         sample_pil = Image.open(f"{sample_dir}/{i:06d}.png")
+#         sample_np = np.asarray(sample_pil).astype(np.uint8)
+#         samples.append(sample_np)
+#     samples = np.stack(samples)
+#     assert samples.shape == (num, samples.shape[1], samples.shape[2], 3)
+#     npz_path = f"{sample_dir}.npz"
+#     np.savez(npz_path, arr_0=samples)
+#     print(f"Saved .npz file to {npz_path} [shape={samples.shape}].")
+#     return npz_path
+
+
+def create_npz_from_sample_folder(sample_dir, num=50_000, overwrite=False):
     """
     Builds a single .npz file from a folder of .png samples.
+    Writes atomically to avoid leaving/using stale final files.
     """
+    npz_path = f"{sample_dir}.npz"
+    tmp_npz_path = f"{sample_dir}.tmp.npz"
+
+    if os.path.exists(npz_path):
+        if not overwrite:
+            raise FileExistsError(
+                f"Refusing to overwrite existing npz: {npz_path}. "
+                f"Pass overwrite=True if this is intended."
+            )
+        os.remove(npz_path)
+
+    if os.path.exists(tmp_npz_path):
+        os.remove(tmp_npz_path)
+
     samples = []
     for i in tqdm(range(num), desc="Building .npz file from samples"):
-        sample_pil = Image.open(f"{sample_dir}/{i:06d}.png")
+        png_path = f"{sample_dir}/{i:06d}.png"
+        if not os.path.exists(png_path):
+            raise FileNotFoundError(f"Missing sample png: {png_path}")
+        sample_pil = Image.open(png_path).convert("RGB")
         sample_np = np.asarray(sample_pil).astype(np.uint8)
         samples.append(sample_np)
+
     samples = np.stack(samples)
     assert samples.shape == (num, samples.shape[1], samples.shape[2], 3)
-    npz_path = f"{sample_dir}.npz"
-    np.savez(npz_path, arr_0=samples)
+
+    np.savez(tmp_npz_path, arr_0=samples)
+
+    # atomic rename on same filesystem
+    os.replace(tmp_npz_path, npz_path)
+
     print(f"Saved .npz file to {npz_path} [shape={samples.shape}].")
     return npz_path
+
 
 def plot_full_hidden_evolution(trajectory, save_path):
     """
@@ -183,8 +224,10 @@ def main(args):
         vae = AutoencoderKL.from_pretrained(f"stabilityai/sd-vae-ft-{args.vae}").to(device)
     elif dataset_name == 'cifar10':
         vae = None
-    assert args.cfg_scale >= 1.0, "In almost all cases, cfg_scale be >= 1.0"
-    using_cfg = args.cfg_scale > 1.0
+    # assert args.cfg_scale >= 1.0, "In almost all cases, cfg_scale be >= 1.0"
+    # using_cfg = args.cfg_scale > 1.0
+    assert args.cfg_scale >= 0.0, "In almost all cases, cfg_scale be >= 0.0"
+    using_cfg = args.cfg_scale >= 1.0
 
     sample_folder_dir = f"{args.sample_dir}/{args.exp_name}"
     if rank == 0:
@@ -206,6 +249,8 @@ def main(args):
     pbar = range(iterations)
     pbar = tqdm(pbar) if rank == 0 else pbar
     total = 0
+    all_samples = [] if rank == 0 else None
+    
     for i_batch, _ in enumerate(pbar):
         # Sample inputs:
         z = torch.randn(n, model.in_channels, latent_size, latent_size, device=device)
@@ -231,7 +276,6 @@ def main(args):
         else:
             model_kwargs = dict(
                 y=y, 
-                cfg_scale=args.cfg_scale,
                 max_recursion_steps=args.max_recursion_steps,
                 hidden_state_recursion=args.hidden_state_recursion,
                 cutoff_time_up=args.cutoff_time_up,
@@ -257,7 +301,7 @@ def main(args):
                 eta=args.ddim_eta
             )
         else:
-            samples = diffusion.p_sample_loop(
+            out = diffusion.p_sample_loop(
                 sample_fn, 
                 z.shape, 
                 z, 
@@ -298,18 +342,51 @@ def main(args):
 
         if dataset_name == 'imagenet':
             samples = vae.decode(samples / 0.18215).sample
-        samples = torch.clamp(127.5 * samples + 128.0, 0, 255).permute(0, 2, 3, 1).to("cpu", dtype=torch.uint8).numpy()
-
+            
+        #samples = torch.clamp(127.5 * samples + 128.0, 0, 255).permute(0, 2, 3, 1).to("cpu", dtype=torch.uint8).numpy()
         # Save samples to disk as individual .png files
-        for i, sample in enumerate(samples):
-            index = i * dist.get_world_size() + rank + total
-            Image.fromarray(sample).save(f"{sample_folder_dir}/{index:06d}.png")
+        # for i, sample in enumerate(samples):
+        #     index = i * dist.get_world_size() + rank + total
+        #     Image.fromarray(sample).save(f"{sample_folder_dir}/{index:06d}.png")
+        # total += global_batch_size
+
+        # Keep samples on GPU until after all_gather
+        samples = torch.clamp(127.5 * samples + 128.0, 0, 255).to(torch.uint8)
+        samples = samples.permute(0, 2, 3, 1).contiguous()   # [B, H, W, C] on CUDA
+        gathered = [torch.zeros_like(samples) for _ in range(dist.get_world_size())]
+        dist.all_gather(gathered, samples)
+        
+        if rank == 0:
+            gathered = torch.cat(gathered, dim=0).cpu().numpy()
+            all_samples.append(gathered)
+        
         total += global_batch_size
 
     # Make sure all processes have finished saving their samples before attempting to convert to .npz
+    # dist.barrier()
+    # if rank == 0:
+    #     create_npz_from_sample_folder(sample_folder_dir, args.num_fid_samples)
+    #     print("Done.")
+    # dist.barrier()
+    # dist.destroy_process_group()
+
     dist.barrier()
     if rank == 0:
-        create_npz_from_sample_folder(sample_folder_dir, args.num_fid_samples)
+        all_samples = np.concatenate(all_samples, axis=0)
+        all_samples = all_samples[:args.num_fid_samples]
+    
+        npz_path = f"{sample_folder_dir}.npz"
+        tmp_npz_path = f"{sample_folder_dir}.tmp.npz"
+    
+        if os.path.exists(tmp_npz_path):
+            os.remove(tmp_npz_path)
+        if os.path.exists(npz_path):
+            os.remove(npz_path)
+    
+        np.savez(tmp_npz_path, arr_0=all_samples)
+        os.replace(tmp_npz_path, npz_path)
+    
+        print(f"Saved .npz file to {npz_path} [shape={all_samples.shape}]")
         print("Done.")
     dist.barrier()
     dist.destroy_process_group()

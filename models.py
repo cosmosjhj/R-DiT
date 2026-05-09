@@ -11,6 +11,7 @@
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import numpy as np
 import math
 from timm.models.vision_transformer import PatchEmbed, Attention, Mlp
@@ -19,62 +20,170 @@ from timm.models.vision_transformer import PatchEmbed, Attention, Mlp
 def modulate(x, shift, scale):
     return x * (1 + scale.unsqueeze(1)) + shift.unsqueeze(1)
 
+class SwiGLURecurrentController(nn.Module):
+    def __init__(self, hidden_size, mlp_ratio=2.0):
+        super().__init__()
+        inner = int(hidden_size * mlp_ratio)
+
+        self.w1 = nn.Linear(hidden_size, inner)
+        self.w2 = nn.Linear(hidden_size, inner)
+        self.out = nn.Linear(inner, hidden_size)
+
+    @torch.compile
+    def forward(self, x):
+        z = F.silu(self.w1(x)) * self.w2(x)
+        return x + self.out(z)
+
+class ResidualMLPRecurrentController(nn.Module):
+    def __init__(self, hidden_size, mlp_ratio=2.0):
+        super().__init__()
+        inner = int(hidden_size * mlp_ratio)
+        self.net = nn.Sequential(
+            nn.Linear(hidden_size, inner),
+            nn.SiLU(),
+            nn.Linear(inner, hidden_size),
+        )
+
+    def forward(self, x):
+        return x + self.net(x)
+
+class ConditionedSwiGLURecurrentController(nn.Module):
+    def __init__(self, hidden_size, mlp_ratio=2.0):
+        super().__init__()
+        inner = int(hidden_size * mlp_ratio)
+
+        self.norm = nn.LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6)
+
+        self.adaLN = nn.Sequential(
+            nn.SiLU(),
+            nn.Linear(hidden_size, 2 * hidden_size),
+        )
+
+        self.w1 = nn.Linear(hidden_size, inner)
+        self.w2 = nn.Linear(hidden_size, inner)
+        self.out = nn.Linear(inner, hidden_size)
+
+    @torch.compile
+    def forward(self, x, c):
+        shift, scale = self.adaLN(c).chunk(2, dim=1)
+        z = modulate(self.norm(x), shift, scale)
+        z = F.silu(self.w1(z)) * self.w2(z)
+        return x + self.out(z)
+
 
 #################################################################################
 #               Embedding Layers for Timesteps and Class Labels                 #
 #################################################################################
 
-# class TimestepEmbedder(nn.Module):
-#     """
-#     Embeds scalar timesteps into vector representations.
-#     """
-#     def __init__(self, 
-#                  hidden_size, 
-#                  t_frequency_embedding_size=256, 
-#                  k_frequency_embedding_size=128,
-#                  max_recursion_steps=1):
-#         super().__init__()
 
-#         self.t_frequency_embedding_size = t_frequency_embedding_size
-#         self.k_frequency_embedding_size = k_frequency_embedding_size
-#         self.max_recursion_steps = max_recursion_steps
-#         in_dim = t_frequency_embedding_size + k_frequency_embedding_size
+class ContinuousTimestepEmbedder_withoutdk(nn.Module):
+    """
+    Embeds diffusion timestep and continuous recursion progress without dk.
+    """
+    def __init__(self, 
+                 hidden_size, 
+                 t_frequency_embedding_size=256, 
+                 k_frequency_embedding_size=256,
+                 max_recursion_steps=1):
+        super().__init__()
+
+        self.t_frequency_embedding_size = t_frequency_embedding_size
+        self.k_frequency_embedding_size = k_frequency_embedding_size
+        self.max_recursion_steps = max_recursion_steps
+        in_dim = t_frequency_embedding_size + k_frequency_embedding_size
     
-#         self.mlp = nn.Sequential(
-#             nn.Linear(in_dim, hidden_size, bias=True),
-#             nn.SiLU(),
-#             nn.Linear(hidden_size, hidden_size, bias=True),
-#         )
+        self.mlp = nn.Sequential(
+            nn.Linear(in_dim, hidden_size, bias=True),
+            nn.SiLU(),
+            nn.Linear(hidden_size, hidden_size, bias=True),
+        )
 
-#     @staticmethod
-#     def sinusoidal_embedding(x, dim, max_period=10000):
-#         half = dim // 2
-#         freqs = torch.exp(
-#             -math.log(max_period) * torch.arange(start=0, end=half, dtype=torch.float32, device=x.device) / half
-#         )
-#         args = x[:, None].float() * freqs[None]
-#         emb = torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
-#         if dim % 2:
-#             emb = torch.cat([emb, torch.zeros_like(emb[:, :1])], dim=-1)
-#         return emb
+    @staticmethod
+    def sinusoidal_embedding(x, dim, max_period=10000):
+        half = dim // 2
+        freqs = torch.exp(
+            -math.log(max_period) * torch.arange(start=0, end=half, dtype=torch.float32, device=x.device) / half
+        )
+        args = x[:, None].float() * freqs[None]
+        emb = torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
+        if dim % 2:
+            emb = torch.cat([emb, torch.zeros_like(emb[:, :1])], dim=-1)
+        return emb
 
-#     def forward(self, t, k):
-#         # diffusion timestep embedding
-#         t_emb = self.sinusoidal_embedding(t, self.t_frequency_embedding_size)
+    def forward(self, t, k):
+        # diffusion timestep embedding
+        t_emb = self.sinusoidal_embedding(t, self.t_frequency_embedding_size)
 
-#         # normalize recursion step to [0, 1]
-#         if self.max_recursion_steps > 1:
-#             k_float = k.float() / (self.max_recursion_steps - 1)
-#         else:
-#             k_float = torch.zeros_like(t, dtype=torch.float32)
+        # Sampling/training now pass k as continuous progress in [0, 1].
+        # Keep integer-k callers compatible by normalizing values above 1.
+        k_float = k.float()
+        if self.max_recursion_steps > 1 and k_float.max() > 1.0:
+            k_float = k_float / (self.max_recursion_steps - 1)
 
-#         # recursion embedding
-#         k_emb = self.sinusoidal_embedding(k_float, self.k_frequency_embedding_size)
+        # recursion embedding
+        k_emb = self.sinusoidal_embedding(k_float * 1000.0, self.k_frequency_embedding_size)
 
-#         joint = torch.cat([t_emb, k_emb], dim=-1)
-#         out = self.mlp(joint)
-#         return out
+        joint = torch.cat([t_emb, k_emb], dim=-1)
+        out = self.mlp(joint)
+        return out
     
+class ContinuousTimestepEmbedder(nn.Module):
+    """
+    Embeds continuous timesteps (t), recursion progress (k), and step size (dk).
+    """
+    def __init__(self, hidden_size, frequency_embedding_size=256, max_recursion_steps=1):
+        super().__init__()
+        self.frequency_embedding_size = frequency_embedding_size
+        self.max_recursion_steps = max_recursion_steps
+
+        # Concatenate frequency features for t, k, and dk.
+        in_dim = frequency_embedding_size * 3
+        self.mlp = nn.Sequential(
+            nn.Linear(in_dim, hidden_size, bias=True),
+            nn.SiLU(),
+            nn.Linear(hidden_size, hidden_size, bias=True),
+        )
+
+    @staticmethod
+    def timestep_embedding(t, dim, max_period=10000):
+        """
+        Create sinusoidal timestep embeddings for continuous values.
+        """
+        half = dim // 2
+        freqs = torch.exp(
+            -math.log(max_period) * torch.arange(start=0, end=half, dtype=torch.float32) / half
+        ).to(device=t.device)
+
+        args = t[:, None].float() * freqs[None]
+        embedding = torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
+        if dim % 2:
+            embedding = torch.cat([embedding, torch.zeros_like(embedding[:, :1])], dim=-1)
+        return embedding
+
+    def forward(self, t, k, dk=1.0):
+        # t is a float in [0, 1000]
+        t_freq = self.timestep_embedding(t, self.frequency_embedding_size)
+
+        # k is a continuous float in [0.0, 1.0] provided by the training/inference loop.
+        k_freq = self.timestep_embedding(k * 1000.0, self.frequency_embedding_size)
+
+        if not torch.is_tensor(dk):
+            dk = torch.full_like(t, float(dk), dtype=torch.float32)
+        else:
+            dk = dk.to(device=t.device, dtype=torch.float32)
+            if dk.ndim == 0:
+                dk = dk.expand_as(t)
+            else:
+                dk = dk.reshape_as(t)
+
+        # Log-scale step sizes so halving dk shifts the code by a fixed amount:
+        # dk=1 -> 0, 1/2 -> 250, 1/4 -> 500, 1/8 -> 750, 1/16 -> 1000.
+        dk_code = -torch.log2(dk.clamp_min(1e-6)) * 250.0
+        dk_freq = self.timestep_embedding(dk_code, self.frequency_embedding_size)
+
+        joint = torch.cat([t_freq, k_freq, dk_freq], dim=-1)
+        return self.mlp(joint)
+
 class TimestepEmbedder(nn.Module):
     """
     Embeds scalar timesteps into vector representations.
@@ -261,12 +370,27 @@ class DiT(nn.Module):
         self.num_heads = num_heads
 
         self.x_embedder = PatchEmbed(input_size, patch_size, in_channels, hidden_size, bias=True)
+
+        # Ablation A: Naive Weight Sharing (no step-conditioning)
+        # self.t_embedder = OriginalTimestepEmbedder(hidden_size=hidden_size)
+
+        # Ablation B,C,D: Step-Conditioned Timestep Embedding (ACTIVE)
+        # if max_recursion_steps == 1:
+        #     self.t_embedder = OriginalTimestepEmbedder(hidden_size=hidden_size)
+        #     self.do_recursion = False
+        # else:
+        #     self.t_embedder = TimestepEmbedder(hidden_size=hidden_size, max_recursion_steps=max_recursion_steps)
+        #     self.do_recursion = True
+
+        # Ablation E: Continuous Step Embedding (ACTIVE)
         if max_recursion_steps == 1:
             self.t_embedder = OriginalTimestepEmbedder(hidden_size=hidden_size)
             self.do_recursion = False
         else:
-            self.t_embedder = TimestepEmbedder(hidden_size=hidden_size, max_recursion_steps=max_recursion_steps)
+            self.t_embedder = ContinuousTimestepEmbedder(hidden_size=hidden_size, max_recursion_steps=max_recursion_steps)
+            # self.t_embedder = ContinuousTimestepEmbedder_withoutdk(hidden_size=hidden_size, max_recursion_steps=max_recursion_steps)
             self.do_recursion = True
+
         self.y_embedder = LabelEmbedder(num_classes, hidden_size, class_dropout_prob)
         num_patches = self.x_embedder.num_patches
         # Will use fixed sin-cos embedding:
@@ -284,15 +408,30 @@ class DiT(nn.Module):
             nn.Linear(hidden_size, 2 * hidden_size, bias=True)
         )
         # Added for ablation C
-        self.recur_delta_proj = nn.Linear(hidden_size, hidden_size, bias=True)
+        # self.recur_delta_proj = nn.Linear(hidden_size, hidden_size, bias=True)
+        # self.recur_step_gate = nn.Sequential(
+        #     nn.SiLU(),
+        #     nn.Linear(hidden_size, 1, bias=True)
+        # )
+
+        # Ablation F
+        self.recur_delta_proj = ConditionedSwiGLURecurrentController(
+            hidden_size,
+            mlp_ratio=2.0,  
+        )
+        # self.recur_step_gate = nn.Sequential(
+        #     nn.SiLU(),
+        #     nn.Linear(hidden_size, hidden_size, bias=True), 
+        # )
         self.recur_step_gate = nn.Sequential(
             nn.SiLU(),
-            nn.Linear(hidden_size, 1, bias=True)
+            nn.Linear(hidden_size, 1, bias=True), 
         )
-
+        
         self.initialize_weights()
 
         self.do_analysis = do_analysis
+        self._last_layer_drift_stats = None
 
     def initialize_weights(self):
         # Initialize transformer layers:
@@ -328,18 +467,29 @@ class DiT(nn.Module):
         nn.init.constant_(self.final_layer.adaLN_modulation[-1].bias, 0)
         nn.init.constant_(self.final_layer.linear.weight, 0)
         nn.init.constant_(self.final_layer.linear.bias, 0)
-        
+
         # Ablation B
         nn.init.constant_(self.recur_modulation[-1].weight, 0)
         nn.init.constant_(self.recur_modulation[-1].bias, 0)
-        
+
         # Ablation C
-        nn.init.constant_(self.recur_delta_proj.weight, 0)
-        nn.init.constant_(self.recur_delta_proj.bias, 0)
+        # nn.init.constant_(self.recur_delta_proj.weight, 0)
+        # nn.init.constant_(self.recur_delta_proj.bias, 0)
 
         nn.init.constant_(self.recur_step_gate[-1].weight, 0)
         nn.init.constant_(self.recur_step_gate[-1].bias, -2.0)
-
+        if hasattr(self.recur_delta_proj, "expand"):
+            nn.init.constant_(self.recur_delta_proj.expand.weight, 0)
+            nn.init.constant_(self.recur_delta_proj.expand.bias, 0)
+        if isinstance(self.recur_delta_proj, SwiGLURecurrentController):
+            nn.init.constant_(self.recur_delta_proj.out.weight, 0)
+            nn.init.constant_(self.recur_delta_proj.out.bias, 0)
+        if isinstance(self.recur_delta_proj, ConditionedSwiGLURecurrentController):
+            nn.init.constant_(self.recur_delta_proj.adaLN[-1].weight, 0)
+            nn.init.constant_(self.recur_delta_proj.adaLN[-1].bias, 0)
+            nn.init.constant_(self.recur_delta_proj.out.weight, 0)
+            nn.init.constant_(self.recur_delta_proj.out.bias, 0)
+            
     def unpatchify(self, x):
         """
         x: (N, T, patch_size**2 * C)
@@ -355,7 +505,54 @@ class DiT(nn.Module):
         imgs = x.reshape(shape=(x.shape[0], c, h * p, h * p))
         return imgs
 
-    def forward(self, x, t, y, k=None, hidden_state=None, last_recur=None, recur_start=0.0, recur_end=1.0):
+    @staticmethod
+    def _stat_dict(values, prefix):
+        return {
+            f"{prefix}_mean": values.mean().item(),
+            f"{prefix}_std": values.std(unbiased=False).item(),
+            f"{prefix}_min": values.min().item(),
+            f"{prefix}_max": values.max().item(),
+        }
+
+    @classmethod
+    def _layer_drift_record(cls, before, after, layer_index, stage):
+        before_flat = before.detach().float().reshape(before.shape[0], -1)
+        after_flat = after.detach().float().reshape(after.shape[0], -1)
+        delta = after_flat - before_flat
+
+        before_norm = before_flat.norm(dim=1).clamp_min(1e-8)
+        after_norm = after_flat.norm(dim=1).clamp_min(1e-8)
+        delta_norm = delta.norm(dim=1)
+        relative_l2 = delta_norm / before_norm
+        rms_delta = delta.pow(2).mean(dim=1).sqrt()
+        cosine = (before_flat * after_flat).sum(dim=1) / (before_norm * after_norm)
+
+        record = {
+            "stage": stage,
+            "layer_index": int(layer_index),
+        }
+        record.update(cls._stat_dict(before_norm, "input_norm"))
+        record.update(cls._stat_dict(after_norm, "output_norm"))
+        record.update(cls._stat_dict(cosine, "layer_cos"))
+        record.update(cls._stat_dict(relative_l2, "layer_relative_l2"))
+        record.update(cls._stat_dict(rms_delta, "layer_rms_delta"))
+        return record
+
+    def forward(
+        self,
+        x,
+        t,
+        y,
+        k=None,
+        dk=1.0,
+        hidden_state=None,
+        last_recur=None,
+        recur_start=0.0,
+        recur_end=1.0,
+        track_recur_alpha=False,
+        track_layer_drift=False,
+        force_drop_ids=None,
+    ):
         """
         Forward pass of DiT.
         x: (N, C, H, W) tensor of spatial inputs (images or latent representations of images)
@@ -368,53 +565,137 @@ class DiT(nn.Module):
         n = len(self.blocks)
         s = int(round(n * recur_start))
         e = int(round(n * recur_end))
+        if self.do_analysis:
+            layer_history = []
+        self._last_layer_drift_stats = [] if track_layer_drift else None
 
         if x is not None:
             # (N, D)
             x_tokens = self.x_embedder(x) + self.pos_embed
-            if self.do_analysis:
-                layer_history = []
-        
+
+        # Ablation A
+        # t_emb = self.t_embedder(t)
+
+        # Ablation B, C, D, E
         if self.do_recursion:
-            t_emb = self.t_embedder(t, k)          # (N, D)
+            # t_emb = self.t_embedder(t, k)
+            t_emb = self.t_embedder(t, k, dk)
         else:
             t_emb = self.t_embedder(t)
-        y_emb = self.y_embedder(y, self.training)  # (N, D)
-        c = t_emb + y_emb                          
+
+        y_emb = self.y_embedder(y, self.training, force_drop_ids=force_drop_ids)  # (N, D)
+        c = t_emb + y_emb
+
+        self._last_recur_alpha_stats = None
+        alpha = None
+        should_compute_alpha = (
+            self.do_recursion
+            and (
+                track_recur_alpha
+                or (hidden_state is not None and self.hidden_state_recursion)
+            )
+        )
+        if should_compute_alpha:
+            alpha = torch.sigmoid(self.recur_step_gate(c)).unsqueeze(1)  # (N,1,1)
+            if track_recur_alpha:
+                with torch.no_grad():
+                    alpha_for_stats = alpha.detach()
+                    if torch.is_tensor(dk):
+                        dk_for_stats = dk.to(
+                            device=alpha_for_stats.device,
+                            dtype=alpha_for_stats.dtype,
+                        )
+                        if dk_for_stats.ndim == 0:
+                            dk_for_stats = dk_for_stats.view(1, 1, 1)
+                        else:
+                            dk_for_stats = dk_for_stats.reshape(-1, 1, 1)
+                    else:
+                        dk_for_stats = alpha_for_stats.new_tensor(float(dk))
+                    effective_alpha = dk_for_stats * alpha_for_stats
+                    self._last_recur_alpha_stats = {
+                        "alpha_mean": alpha_for_stats.mean().item(),
+                        "alpha_std": alpha_for_stats.std(unbiased=False).item(),
+                        "alpha_min": alpha_for_stats.min().item(),
+                        "alpha_max": alpha_for_stats.max().item(),
+                        "effective_alpha_mean": effective_alpha.mean().item(),
+                        "effective_alpha_std": effective_alpha.std(unbiased=False).item(),
+                        "effective_alpha_min": effective_alpha.min().item(),
+                        "effective_alpha_max": effective_alpha.max().item(),
+                        "alpha_used": bool(hidden_state is not None and self.hidden_state_recursion),
+                    }
 
         if hidden_state is None or (not self.hidden_state_recursion):
             x = x_tokens
-            for block in self.blocks[:e]:
+            for layer_index, block in enumerate(self.blocks[:e]):
+                before = x
                 x = block(x, c)
+                if track_layer_drift:
+                    self._last_layer_drift_stats.append(
+                        self._layer_drift_record(before, x, layer_index, "base")
+                    )
                 if self.do_analysis:
                     layer_history.append(x.detach().cpu())
         else:
-            h = hidden_state                                  # persistent recurrent state
-            # conditioned boundary
-            h_norm = self.norm_recur(h)
-            shift, scale = self.recur_modulation(c).chunk(2, dim=1)
-            # ------- Ablation B : ada-LN normalization ---------------
+            h = hidden_state
+            # persistent recurrent state
+            ## ------- Ablation A, B : Naive Weight Sharing ---------------
+            # x = h  # Direct pass-through, no adaLN or gating
+
+            # ------- Ablation C : Step-Conditioned adaLN (ACTIVE) ---------------
+            # # 1. Normalize the persistent state
+            # h_norm = self.norm_recur(h)
+            # # 2. Generate shift and scale parameters from the step-aware conditioning vector (c)
+            # shift, scale = self.recur_modulation(c).chunk(2, dim=1)
+            # # 3. Apply the modulation (Overwrite method)
             # x = modulate(h_norm, shift, scale)
+
             # for block in self.blocks[s:e]:
             #     x = block(x, c)
             #     if self.do_analysis:
             #         layer_history.append(x.detach().cpu())
-            # ------ Ablation C : controlled residual write, gating with delta -------------------
+
+            # ------- Ablation D, E : Pure Gated Residual (ACTIVE) ---------------
+            h_norm = self.norm_recur(h)
+            shift, scale = self.recur_modulation(c).chunk(2, dim=1)
             delta = modulate(h_norm, shift, scale)
-            for block in self.blocks[s:e]:
+            for layer_index, block in enumerate(self.blocks[s:e], start=s):
+                before = delta
                 delta = block(delta, c)
+                if track_layer_drift:
+                    self._last_layer_drift_stats.append(
+                        self._layer_drift_record(before, delta, layer_index, "recur_delta")
+                    )
                 if self.do_analysis:
                     layer_history.append(delta.detach().cpu())
-            delta = self.recur_delta_proj(delta)
-            alpha = torch.sigmoid(self.recur_step_gate(c)).unsqueeze(1)  # (N,1,1)
+            delta = self.recur_delta_proj(delta, c)
+            if alpha is None:
+                alpha = torch.sigmoid(self.recur_step_gate(c)).unsqueeze(1)  # (N,1,1)
             # controlled residual write
+
+            # Ablation D: disretized k
             x = h + alpha * delta
-    
+
+            # Ablation E: continuous k / EULER INTEGRATION STEP: Use dk!
+            # if torch.is_tensor(dk):
+            #     dk_for_update = dk.to(device=alpha.device, dtype=alpha.dtype)
+            #     if dk_for_update.ndim == 0:
+            #         dk_for_update = dk_for_update.view(1, 1, 1)
+            #     else:
+            #         dk_for_update = dk_for_update.reshape(-1, 1, 1)
+            # else:
+            #     dk_for_update = float(dk)
+            # x = h + (dk_for_update * alpha) * delta
+
         raw_hidden = x
 
         if last_recur:
-            for block in self.blocks[e:]:
+            for layer_index, block in enumerate(self.blocks[e:], start=e):
+                before = x
                 x = block(x, c)
+                if track_layer_drift:
+                    self._last_layer_drift_stats.append(
+                        self._layer_drift_record(before, x, layer_index, "tail")
+                    )
             if self.do_analysis:
                 layer_history.append(x.detach().cpu())
             x = self.final_layer(x, c)
@@ -427,20 +708,28 @@ class DiT(nn.Module):
             return x, raw_hidden
         return x, layer_history
 
+
     def forward_with_cfg(self, x, t, y, cfg_scale, k=None, hidden_state=None, **kwargs):
         """
         Forward pass of DiT, but also batches the unconditional forward pass for classifier-free guidance.
         """
         # https://github.com/openai/glide-text2im/blob/main/notebooks/text2im.ipynb
-        half = x[: len(x) // 2]
-        combined = torch.cat([half, half], dim=0)
-        
+        if x is None:
+            combined = None
+        else:
+            half = x[: len(x) // 2]
+            combined = torch.cat([half, half], dim=0)
+
         model_out, new_hidden = self.forward(
             combined, t, y,
             k=k,
             hidden_state=hidden_state,
             **kwargs
         )
+
+        if model_out is None:
+            return None, new_hidden
+
         # For exact reproducibility reasons, we apply classifier-free guidance on only
         # three channels by default. The standard approach to cfg applies it to all channels.
         # This can be done by uncommenting the following line and commenting-out the line following that.
@@ -561,11 +850,17 @@ def DiT_SS_4(**kwargs):
 def DiT_SS_8(**kwargs):
     return DiT(depth=6, hidden_size=384, patch_size=8, num_heads=6, **kwargs)
 
-def DiT_SSS_384_2(**kwargs):
+def DiT_SSS_2(**kwargs):
     return DiT(depth=3, hidden_size=384, patch_size=2, num_heads=6, **kwargs)
 
 def DiT_SSS_768_2(**kwargs):
     return DiT(depth=3, hidden_size=768, patch_size=2, num_heads=12, **kwargs)
+
+def DiT_SSS_1152_2(**kwargs):
+    return DiT(depth=3, hidden_size=1152, patch_size=2, num_heads=16, **kwargs)
+
+def DiT_SSS_1792_2(**kwargs):
+    return DiT(depth=3, hidden_size=1792, patch_size=2, num_heads=28, **kwargs)
 
 DiT_models = {
     'DiT-XL/2': DiT_XL_2,  'DiT-XL/4': DiT_XL_4,  'DiT-XL/8': DiT_XL_8,
@@ -573,6 +868,7 @@ DiT_models = {
     'DiT-B/2':  DiT_B_2,   'DiT-B/4':  DiT_B_4,   'DiT-B/8':  DiT_B_8,
     'DiT-S/2':  DiT_S_2,   'DiT-S/4':  DiT_S_4,   'DiT-S/8':  DiT_S_8,
     'DiT-SS/384/2': DiT_SS_384_2,  'DiT-SS/4': DiT_SS_4,  'DiT-SS/8': DiT_SS_8,
-    'DiT-SL/2': DiT_SL_2,  'DiT-SS/768/2': DiT_SS_768_2, 'DiT-SSS/384/2': DiT_SSS_384_2,
-    'DiT-SSS/768/2': DiT_SSS_768_2
+    'DiT-SL/2': DiT_SL_2,  'DiT-SS/768/2': DiT_SS_768_2, 'DiT-SSS/2': DiT_SSS_2,
+    'DiT-SSS/768/2': DiT_SSS_768_2, 'DiT-SSS/1152/2': DiT_SSS_1152_2,
+    'DiT-SSS/1792/2': DiT_SSS_1792_2,
 }

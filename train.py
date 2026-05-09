@@ -294,7 +294,7 @@ def main(args):
     # Initialize Accelerator with the kwargs
     accelerator = Accelerator(
         mixed_precision="bf16",
-        kwargs_handlers=[kwargs]
+        kwargs_handlers=[kwargs, ddp_kwargs]
     )
     set_seed(args.global_seed)
     device = accelerator.device
@@ -491,31 +491,33 @@ def main(args):
                 log_steps = 0
                 start_time = time()
 
-            # Save DiT checkpoint:
-            if train_steps % args.ckpt_every == 0 and train_steps > 0:
+            # Validation:
+            if train_steps % args.eval_every == 0 and train_steps > 0:
+                if train_steps % args.ckpt_every == 0:
+                    if accelerator.is_main_process:
+                        checkpoint = {
+                            "model": accelerator.get_state_dict(model),
+                            "ema": ema.state_dict(),
+                            "opt": opt.state_dict(),
+                            "args": args
+                        }
+                        
+                        current_ckpt_path = f"{checkpoint_dir}/{train_steps:07d}.pt"
+                        torch.save(checkpoint, current_ckpt_path)
+                        logger.info(f"Saved checkpoint to {current_ckpt_path}")  
+                        # 3. Rolling Window Logic (Delete Oldest)
+                        last_n_checkpoints.append(current_ckpt_path)
+                        if len(last_n_checkpoints) > max_keep_ckpts:
+                            oldest_ckpt = last_n_checkpoints.pop(0) # Remove first item
+                            if os.path.exists(oldest_ckpt):
+                                os.remove(oldest_ckpt)
+                                logger.info(f"Deleted old checkpoint: {oldest_ckpt}")
+                    
+                # 4. Run Evaluation (FID/IS)
+                # NOTE: We use 'ema' for evaluation as it gives better results
                 if accelerator.is_main_process:
-                    checkpoint = {
-                        "model": accelerator.get_state_dict(model),
-                        "ema": ema.state_dict(),
-                        "opt": opt.state_dict(),
-                        "args": args
-                    }
-                    
-                    current_ckpt_path = f"{checkpoint_dir}/{train_steps:07d}.pt"
-                    torch.save(checkpoint, current_ckpt_path)
-                    logger.info(f"Saved checkpoint to {current_ckpt_path}")  
-                    # 3. Rolling Window Logic (Delete Oldest)
-                    last_n_checkpoints.append(current_ckpt_path)
-                    if len(last_n_checkpoints) > max_keep_ckpts:
-                        oldest_ckpt = last_n_checkpoints.pop(0) # Remove first item
-                        if os.path.exists(oldest_ckpt):
-                            os.remove(oldest_ckpt)
-                            logger.info(f"Deleted old checkpoint: {oldest_ckpt}")
-                                        
-                    # 4. Run Evaluation (FID/IS)
-                    # NOTE: We use 'ema' for evaluation as it gives better results
                     logger.info("Running intermediate FID/IS evaluation...")
-                    
+                
                 metrics = evaluate_fid_is(
                     model=ema,
                     diffusion=eval_diffusion,
@@ -548,7 +550,7 @@ def main(args):
                     logger.info(f"Step {train_steps}: Precision: {metrics['Precision']:.4f}, Recall: {metrics['Recall']:.4f}")
                     
                 dist.barrier()
-                    
+                        
                 
     model.eval()  # important! This disables randomized embedding dropout
     # do any sampling/FID calculation/etc. with ema (or model) in eval mode ...
@@ -592,6 +594,7 @@ if __name__ == "__main__":
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--log-every", type=int, default=100)
     parser.add_argument("--ckpt-every", type=int, default=50_000)
+    parser.add_argument("--eval-every", type=int, default=50_000)
     parser.add_argument("--predict-xstart", type=str2bool, default=False, help="Whether DiT should predict x0 (denoised image) or eps (noise).")
     parser.add_argument("--max-recursion-steps", type=int, default=1)
     parser.add_argument("--recursive-weight", type=float, default=1.0)
