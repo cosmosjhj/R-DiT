@@ -340,6 +340,10 @@ def main(args):
             num_classes=args.num_classes,
             learn_sigma=False,
             use_qknorm=args.use_qknorm,
+            use_swiglu=args.use_swiglu,
+            use_rope=args.use_rope,
+            use_rmsnorm=args.use_rmsnorm,
+            wo_shift=args.wo_shift,
             max_recursion_steps=args.max_recursion_steps,
             hidden_state_recursion=args.hidden_state_recursion,
         )
@@ -350,6 +354,10 @@ def main(args):
             in_channels=3,
             learn_sigma=False,
             use_qknorm=args.use_qknorm,
+            use_swiglu=args.use_swiglu,
+            use_rope=args.use_rope,
+            use_rmsnorm=args.use_rmsnorm,
+            wo_shift=args.wo_shift,
             max_recursion_steps=args.max_recursion_steps,
             hidden_state_recursion=args.hidden_state_recursion,
         )
@@ -599,6 +607,10 @@ if __name__ == "__main__":
     parser.add_argument("--eval-every", type=int, default=50_000)
     parser.add_argument("--predict-xstart", type=str2bool, default=False, help="Whether DiT should predict x0 (denoised image) or eps (noise).")
     parser.add_argument("--use-qknorm", type=str2bool, default=False, help="Apply per-head normalization to query and key tensors before attention.")
+    parser.add_argument("--use-swiglu", type=str2bool, default=False, help="Use SwiGLU in the transformer MLP blocks.")
+    parser.add_argument("--use-rope", type=str2bool, default=False, help="Use rotary positional embeddings in attention.")
+    parser.add_argument("--use-rmsnorm", type=str2bool, default=False, help="Use RMSNorm in place of LayerNorm where supported.")
+    parser.add_argument("--wo-shift", type=str2bool, default=False, help="Disable the adaptive shift term in DiT blocks.")
     parser.add_argument("--max-recursion-steps", type=int, default=1)
     parser.add_argument("--recursive-weight", type=float, default=1.0)
     parser.add_argument("--hidden-state-recursion", type=str2bool, default=False)

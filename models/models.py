@@ -522,7 +522,7 @@ class DiT(nn.Module):
         num_classes=1000,
         learn_sigma=False,
         use_qknorm=False,
-        use_swiglu=True,
+        use_swiglu=False,
         use_rope=False,
         use_rmsnorm=False,
         wo_shift=False,
