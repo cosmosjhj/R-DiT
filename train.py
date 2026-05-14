@@ -31,7 +31,7 @@ import logging
 
 from accelerate import Accelerator
 from accelerate.utils import set_seed, InitProcessGroupKwargs, DistributedDataParallelKwargs
-from models import DiT_models
+from models.models import DiT_models
 from diffusion import create_diffusion
 from diffusers.models import AutoencoderKL
 
@@ -339,6 +339,7 @@ def main(args):
             input_size=latent_size,
             num_classes=args.num_classes,
             learn_sigma=False,
+            use_qknorm=args.use_qknorm,
             max_recursion_steps=args.max_recursion_steps,
             hidden_state_recursion=args.hidden_state_recursion,
         )
@@ -348,6 +349,7 @@ def main(args):
             num_classes=args.num_classes, 
             in_channels=3,
             learn_sigma=False,
+            use_qknorm=args.use_qknorm,
             max_recursion_steps=args.max_recursion_steps,
             hidden_state_recursion=args.hidden_state_recursion,
         )
@@ -596,6 +598,7 @@ if __name__ == "__main__":
     parser.add_argument("--ckpt-every", type=int, default=50_000)
     parser.add_argument("--eval-every", type=int, default=50_000)
     parser.add_argument("--predict-xstart", type=str2bool, default=False, help="Whether DiT should predict x0 (denoised image) or eps (noise).")
+    parser.add_argument("--use-qknorm", type=str2bool, default=False, help="Apply per-head normalization to query and key tensors before attention.")
     parser.add_argument("--max-recursion-steps", type=int, default=1)
     parser.add_argument("--recursive-weight", type=float, default=1.0)
     parser.add_argument("--hidden-state-recursion", type=str2bool, default=False)
