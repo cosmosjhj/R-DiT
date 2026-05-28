@@ -13,7 +13,8 @@ For a simple single-GPU/CPU sampling script, see sample.py.
 """
 import torch
 import torch.distributed as dist
-from models import DiT_models
+from models.models import DiT_models
+from models.ffn import FFN_TYPES, normalize_ffn_type
 from download import find_model
 from diffusion import create_diffusion
 from diffusers.models import AutoencoderKL
@@ -25,6 +26,95 @@ import math
 import argparse
 import matplotlib.pyplot as plt
 from matplotlib.colors import LogNorm
+
+
+CHECKPOINT_ARCH_FIELDS = (
+    "model",
+    "data_name",
+    "image_size",
+    "num_classes",
+    "ffn_type",
+    "use_swiglu",
+    "ffn_local_kernel_size",
+    "ffn_local_mixer_depth",
+    "ffn_inner_recursion_steps",
+    "max_recursion_steps",
+    "hidden_state_recursion",
+    "recur_attn_window_size",
+    "recur_attn_start_step",
+    "recur_attn_mode",
+    "use_qknorm",
+    "use_rope",
+    "use_rmsnorm",
+    "wo_shift",
+)
+
+
+def _get_checkpoint_arg(args_obj, name):
+    if args_obj is None:
+        return None
+    if isinstance(args_obj, dict):
+        return args_obj.get(name)
+    return getattr(args_obj, name, None)
+
+
+def _extract_state_dict_and_args(ckpt_path):
+    checkpoint = find_model(ckpt_path)
+    checkpoint_args = checkpoint.get("args") if isinstance(checkpoint, dict) else None
+    state_dict = checkpoint
+    if isinstance(checkpoint, dict):
+        if "ema" in checkpoint:
+            print("Loading EMA weights (Best Quality)...")
+            state_dict = checkpoint["ema"]
+        elif "model" in checkpoint:
+            print("Loading Standard weights (EMA not found)...")
+            state_dict = checkpoint["model"]
+    return state_dict, checkpoint_args
+
+
+def _load_state_dict_with_diagnostics(model, state_dict, runtime_args, checkpoint_args, ckpt_path):
+    incompatible = model.load_state_dict(state_dict, strict=False)
+    if not incompatible.missing_keys and not incompatible.unexpected_keys:
+        return
+
+    lines = [f"Checkpoint architecture mismatch for '{ckpt_path}'."]
+
+    arg_mismatches = []
+    for field in CHECKPOINT_ARCH_FIELDS:
+        runtime_value = _get_checkpoint_arg(runtime_args, field)
+        checkpoint_value = _get_checkpoint_arg(checkpoint_args, field)
+        if runtime_value is None and checkpoint_value is None:
+            continue
+        if runtime_value != checkpoint_value:
+            arg_mismatches.append(
+                f"  - {field}: sampling={runtime_value!r}, checkpoint={checkpoint_value!r}"
+            )
+
+    if arg_mismatches:
+        lines.append("Saved training args differ from the current sampling args:")
+        lines.extend(arg_mismatches)
+
+    if any("token_mixer" in key for key in incompatible.missing_keys):
+        lines.append(
+            "The runtime model expects depthwise token mixer weights, but the checkpoint does not "
+            "contain them. This usually means the sampling server is building a `dwconv_*` FFN "
+            "while the checkpoint was trained with plain `swiglu`/`mlp`, or the two servers are "
+            "running different model code."
+        )
+
+    if incompatible.missing_keys:
+        lines.append("Missing keys:")
+        lines.extend(f"  - {key}" for key in incompatible.missing_keys[:20])
+        if len(incompatible.missing_keys) > 20:
+            lines.append(f"  ... and {len(incompatible.missing_keys) - 20} more")
+
+    if incompatible.unexpected_keys:
+        lines.append("Unexpected keys:")
+        lines.extend(f"  - {key}" for key in incompatible.unexpected_keys[:20])
+        if len(incompatible.unexpected_keys) > 20:
+            lines.append(f"  ... and {len(incompatible.unexpected_keys) - 20} more")
+
+    raise RuntimeError("\n".join(lines))
 
 def str2bool(v):
     if isinstance(v, bool):
@@ -161,6 +251,7 @@ def main(args):
     torch.backends.cuda.matmul.allow_tf32 = args.tf32  # True: fast but may lead to some small numerical differences
     assert torch.cuda.is_available(), "Sampling with DDP requires at least one GPU. sample.py supports CPU-only usage"
     torch.set_grad_enabled(False)
+    args.ffn_type = normalize_ffn_type(args.ffn_type, use_swiglu=args.use_swiglu)
 
     # Setup DDP:
     dist.init_process_group("nccl")
@@ -178,6 +269,16 @@ def main(args):
         assert args.model == "DiT-XL/2", "Only DiT-XL/2 models are available for auto-download."
         assert args.image_size in [256, 512]
         assert args.num_classes == 1000
+        if args.ffn_type != "mlp":
+            raise ValueError(
+                "Auto-downloaded checkpoints only support the default MLP FFN. "
+                "Pass --ckpt when sampling a model trained with a custom ffn_type."
+            )
+        if args.ffn_inner_recursion_steps != 1:
+            raise ValueError(
+                "Auto-downloaded checkpoints only support ffn_inner_recursion_steps=1. "
+                "Pass --ckpt when sampling a checkpoint trained with nested FFN recursion."
+            )
 
     # Load model:
     if dataset_name == 'imagenet':
@@ -187,8 +288,15 @@ def main(args):
             input_size=latent_size,
             num_classes=args.num_classes,
             learn_sigma=False,
+            ffn_type=args.ffn_type,
+            ffn_local_kernel_size=args.ffn_local_kernel_size,
+            ffn_local_mixer_depth=args.ffn_local_mixer_depth,
+            recur_attn_window_size=args.recur_attn_window_size,
+            recur_attn_start_step=args.recur_attn_start_step,
+            recur_attn_mode=args.recur_attn_mode,
             max_recursion_steps=args.max_recursion_steps,
             hidden_state_recursion=args.hidden_state_recursion,
+            ffn_inner_recursion_steps=args.ffn_inner_recursion_steps,
             do_analysis=args.do_hidden_trajectory_analysis,
         ).to(device)
     elif dataset_name == 'cifar10':
@@ -198,20 +306,26 @@ def main(args):
             num_classes=args.num_classes, 
             in_channels=3,
             learn_sigma=False,
+            ffn_type=args.ffn_type,
+            ffn_local_kernel_size=args.ffn_local_kernel_size,
+            ffn_local_mixer_depth=args.ffn_local_mixer_depth,
+            recur_attn_window_size=args.recur_attn_window_size,
+            recur_attn_start_step=args.recur_attn_start_step,
+            recur_attn_mode=args.recur_attn_mode,
             max_recursion_steps=args.max_recursion_steps,
-            hidden_state_recursion=args.hidden_state_recursion,            
+            hidden_state_recursion=args.hidden_state_recursion,
+            ffn_inner_recursion_steps=args.ffn_inner_recursion_steps,
         ).to(device)
     # Auto-download a pre-trained model or load a custom DiT checkpoint from train.py:
     ckpt_path = args.ckpt or f"DiT-XL-2-{args.image_size}x{args.image_size}.pt"
-    state_dict = find_model(ckpt_path)
-    if "ema" in state_dict:
-        print("Loading EMA weights (Best Quality)...")
-        state_dict = state_dict["ema"]
-    elif "model" in state_dict:
-        print("Loading Standard weights (EMA not found)...")
-        state_dict = state_dict["model"]
-        
-    model.load_state_dict(state_dict)
+    state_dict, checkpoint_args = _extract_state_dict_and_args(ckpt_path)
+    _load_state_dict_with_diagnostics(
+        model,
+        state_dict,
+        runtime_args=args,
+        checkpoint_args=checkpoint_args,
+        ckpt_path=ckpt_path,
+    )
     model.eval() 
     diffusion = create_diffusion(
                 timestep_respacing=str(args.num_sampling_steps),
@@ -410,6 +524,51 @@ if __name__ == "__main__":
     parser.add_argument("--ckpt", type=str, default=None,
                         help="Optional path to a DiT checkpoint (default: auto-download a pre-trained DiT-XL/2 model).")
     parser.add_argument("--predict-xstart", type=str2bool, default=False, help="Whether DiT should predict x0 (denoised image) or eps (noise).")
+    parser.add_argument(
+        "--ffn-type",
+        type=str,
+        choices=FFN_TYPES,
+        default="mlp",
+        help="Feed-forward block used by the checkpoint.",
+    )
+    parser.add_argument(
+        "--ffn-local-kernel-size",
+        type=int,
+        default=3,
+        help="Odd kernel size for the local depthwise mixer used by dwconv_* checkpoints.",
+    )
+    parser.add_argument(
+        "--ffn-local-mixer-depth",
+        type=int,
+        default=1,
+        help="Number of stacked local depthwise mixers inside dwconv_* checkpoints.",
+    )
+    parser.add_argument(
+        "--ffn-inner-recursion-steps",
+        type=int,
+        default=1,
+        help="How many shared FFN inner-loop updates to run inside each recurrent hidden-state block step.",
+    )
+    parser.add_argument(
+        "--recur-attn-window-size",
+        type=int,
+        default=0,
+        help="Window size for recursive hidden-state attention. Set <=0 to keep global attention everywhere.",
+    )
+    parser.add_argument(
+        "--recur-attn-start-step",
+        type=int,
+        default=1,
+        help="First recursion step index that switches the recurrent hidden-state path to window attention.",
+    )
+    parser.add_argument(
+        "--recur-attn-mode",
+        type=str,
+        choices=["all", "alternate", "late"],
+        default="all",
+        help="How to apply recursive window attention after the start step: all recurrent blocks, alternating global/window blocks, or late recurrent blocks only.",
+    )
+    parser.add_argument("--use-swiglu", type=str2bool, default=False, help="Backward-compatible alias for --ffn-type swiglu.")
     parser.add_argument("--max-recursion-steps", type=int, default=1)
     parser.add_argument("--recursive-weight", type=float, default=1.0)
     parser.add_argument("--hidden-state-recursion", type=str2bool, default=False)

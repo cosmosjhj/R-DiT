@@ -32,6 +32,7 @@ import logging
 from accelerate import Accelerator
 from accelerate.utils import set_seed, InitProcessGroupKwargs, DistributedDataParallelKwargs
 from models.models import DiT_models
+from models.ffn import FFN_TYPES, normalize_ffn_type
 from diffusion import create_diffusion
 from diffusers.models import AutoencoderKL
 
@@ -285,9 +286,11 @@ def main(args):
     """
     Trains a new DiT model.
     """
+    args.ffn_type = normalize_ffn_type(args.ffn_type, use_swiglu=args.use_swiglu)
     assert torch.cuda.is_available(), "Training currently requires at least one GPU."
 
-    ddp_kwargs = DistributedDataParallelKwargs(find_unused_parameters=True)
+    ddp_find_unused = (args.max_recursion_steps == 1) or (not args.hidden_state_recursion) or args.stochastic_depth
+    ddp_kwargs = DistributedDataParallelKwargs(find_unused_parameters=ddp_find_unused)
 
     kwargs = InitProcessGroupKwargs(timeout=timedelta(seconds=1800))
 
@@ -317,7 +320,28 @@ def main(args):
         os.makedirs(args.results_dir, exist_ok=True)  # Make results folder (holds all experiment subfolders)
         experiment_index = len(glob(f"{args.results_dir}/*"))
         model_string_name = args.model.replace("/", "-")  # e.g., DiT-XL/2 --> DiT-XL-2 (for naming folders)
-        canonical_name = f"{experiment_index:03d}-{model_string_name}-recur{args.max_recursion_steps}-lambda{args.recursive_weight}"
+        ffn_suffix = "" if args.ffn_type == "mlp" else f"-ffn{args.ffn_type}"
+        local_mixer_suffix = ""
+        if args.ffn_type.startswith("dwconv"):
+            local_mixer_suffix = (
+                f"-lk{args.ffn_local_kernel_size}"
+                f"-ld{args.ffn_local_mixer_depth}"
+            )
+        recur_attn_suffix = ""
+        if args.recur_attn_window_size > 0:
+            recur_attn_suffix = (
+                f"-raw{args.recur_attn_window_size}"
+                f"-ras{args.recur_attn_start_step}"
+                f"-ram{args.recur_attn_mode}"
+            )
+        ffn_inner_recur_suffix = ""
+        if args.ffn_inner_recursion_steps > 1:
+            ffn_inner_recur_suffix = f"-fir{args.ffn_inner_recursion_steps}"
+        canonical_name = (
+            f"{experiment_index:03d}-{model_string_name}"
+            f"-recur{args.max_recursion_steps}-lambda{args.recursive_weight}"
+            f"{ffn_suffix}{local_mixer_suffix}{recur_attn_suffix}{ffn_inner_recur_suffix}"
+        )
         final_wandb_name = args.wandb_name if args.wandb_name else canonical_name
         
         experiment_dir = f"{args.results_dir}/{experiment_index:03d}-{model_string_name}-{final_wandb_name}"  # Create an experiment folder
@@ -341,11 +365,18 @@ def main(args):
             learn_sigma=False,
             use_qknorm=args.use_qknorm,
             use_swiglu=args.use_swiglu,
+            ffn_type=args.ffn_type,
+            ffn_local_kernel_size=args.ffn_local_kernel_size,
+            ffn_local_mixer_depth=args.ffn_local_mixer_depth,
+            recur_attn_window_size=args.recur_attn_window_size,
+            recur_attn_start_step=args.recur_attn_start_step,
+            recur_attn_mode=args.recur_attn_mode,
             use_rope=args.use_rope,
             use_rmsnorm=args.use_rmsnorm,
             wo_shift=args.wo_shift,
             max_recursion_steps=args.max_recursion_steps,
             hidden_state_recursion=args.hidden_state_recursion,
+            ffn_inner_recursion_steps=args.ffn_inner_recursion_steps,
         )
     elif dataset_name == 'cifar10':
         model = DiT_models[args.model](
@@ -355,11 +386,18 @@ def main(args):
             learn_sigma=False,
             use_qknorm=args.use_qknorm,
             use_swiglu=args.use_swiglu,
+            ffn_type=args.ffn_type,
+            ffn_local_kernel_size=args.ffn_local_kernel_size,
+            ffn_local_mixer_depth=args.ffn_local_mixer_depth,
+            recur_attn_window_size=args.recur_attn_window_size,
+            recur_attn_start_step=args.recur_attn_start_step,
+            recur_attn_mode=args.recur_attn_mode,
             use_rope=args.use_rope,
             use_rmsnorm=args.use_rmsnorm,
             wo_shift=args.wo_shift,
             max_recursion_steps=args.max_recursion_steps,
             hidden_state_recursion=args.hidden_state_recursion,
+            ffn_inner_recursion_steps=args.ffn_inner_recursion_steps,
         )
     # Note that parameter initialization is done within the DiT constructor
     model = model.to(device)
@@ -381,6 +419,7 @@ def main(args):
     vae = AutoencoderKL.from_pretrained(f"stabilityai/sd-vae-ft-{args.vae}").to(device)
     if accelerator.is_main_process:
         logger.info(f"DiT Parameters: {sum(p.numel() for p in model.parameters()):,}")
+        logger.info(f"DDP find_unused_parameters={ddp_find_unused}")
     
     # Setup optimizer (we used default Adam betas=(0.9, 0.999) and a constant learning rate of 1e-4 in our paper):
     opt = torch.optim.AdamW(model.parameters(), lr=1e-4, weight_decay=0)
@@ -396,6 +435,7 @@ def main(args):
             shuffle=True,
             num_workers=args.num_workers,
             pin_memory=True,
+            persistent_workers=args.num_workers > 0,
             drop_last=True
         )
     elif dataset_name == 'cifar10':
@@ -412,6 +452,7 @@ def main(args):
             shuffle=True,
             num_workers=args.num_workers,
             pin_memory=True,
+            persistent_workers=args.num_workers > 0,
             drop_last=True
         )
     if dataset_name == 'imagenet':
@@ -607,6 +648,50 @@ if __name__ == "__main__":
     parser.add_argument("--eval-every", type=int, default=50_000)
     parser.add_argument("--predict-xstart", type=str2bool, default=False, help="Whether DiT should predict x0 (denoised image) or eps (noise).")
     parser.add_argument("--use-qknorm", type=str2bool, default=False, help="Apply per-head normalization to query and key tensors before attention.")
+    parser.add_argument(
+        "--ffn-type",
+        type=str,
+        choices=FFN_TYPES,
+        default="mlp",
+        help="Feed-forward block to use. Depthwise-conv gated FFNs are often strong for recursive image refinement.",
+    )
+    parser.add_argument(
+        "--ffn-local-kernel-size",
+        type=int,
+        default=3,
+        help="Odd kernel size for the local depthwise mixer used by dwconv_* FFNs.",
+    )
+    parser.add_argument(
+        "--ffn-local-mixer-depth",
+        type=int,
+        default=1,
+        help="Number of stacked local depthwise mixers inside dwconv_* FFNs.",
+    )
+    parser.add_argument(
+        "--ffn-inner-recursion-steps",
+        type=int,
+        default=1,
+        help="How many shared FFN inner-loop updates to run inside each recurrent hidden-state block step.",
+    )
+    parser.add_argument(
+        "--recur-attn-window-size",
+        type=int,
+        default=0,
+        help="Window size for recursive hidden-state attention. Set <=0 to keep global attention everywhere.",
+    )
+    parser.add_argument(
+        "--recur-attn-start-step",
+        type=int,
+        default=1,
+        help="First recursion step index that switches the recurrent hidden-state path to window attention.",
+    )
+    parser.add_argument(
+        "--recur-attn-mode",
+        type=str,
+        choices=["all", "alternate", "late"],
+        default="all",
+        help="How to apply recursive window attention after the start step: all recurrent blocks, alternating global/window blocks, or late recurrent blocks only.",
+    )
     parser.add_argument("--use-swiglu", type=str2bool, default=False, help="Use SwiGLU in the transformer MLP blocks.")
     parser.add_argument("--use-rope", type=str2bool, default=False, help="Use rotary positional embeddings in attention.")
     parser.add_argument("--use-rmsnorm", type=str2bool, default=False, help="Use RMSNorm in place of LayerNorm where supported.")

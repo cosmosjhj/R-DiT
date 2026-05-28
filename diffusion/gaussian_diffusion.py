@@ -550,6 +550,7 @@ class GaussianDiffusion:
             dk_float = dk_values[recur_step].item()
             step_kwargs["k"] = th.full_like(t, k_float, dtype=th.float32) # Notice dtype=float32
             step_kwargs["dk"] = dk_float
+            step_kwargs["recur_step_index"] = recur_step
             if do_alpha_analysis:
                 step_kwargs["track_recur_alpha"] = True
             if do_layer_drift_analysis:
@@ -1265,6 +1266,7 @@ class GaussianDiffusion:
             # Feed the continuous floats into the kwargs (Notice dtype is float32 now!)
             current_kwargs["k"] = th.full_like(t, k_float, dtype=th.float32)
             current_kwargs["dk"] = dk_float
+            current_kwargs["recur_step_index"] = recur_step
             # -------------------------------------
 
             if recur_step == 0:

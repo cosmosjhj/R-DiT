@@ -14,9 +14,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 import numpy as np
 import math
-from timm.models.vision_transformer import PatchEmbed, Mlp
+from timm.models.vision_transformer import PatchEmbed
 
-from models.swiglu_ffn import SwiGLUFFN 
+from models.ffn import build_ffn, normalize_ffn_type
 from models.pos_embed import VisionRotaryEmbeddingFast
 try:
     from models.rmsnorm import RMSNorm
@@ -36,7 +36,10 @@ except ModuleNotFoundError:
             return output * self.weight
 
 def modulate(x, shift, scale):
-    return x * (1 + scale.unsqueeze(1)) + shift.unsqueeze(1)
+    x = x * (1 + scale.unsqueeze(1))
+    if shift is not None:
+        x = x + shift.unsqueeze(1)
+    return x
 
 
 class Attention(nn.Module):
@@ -72,8 +75,61 @@ class Attention(nn.Module):
         self.attn_drop = nn.Dropout(attn_drop)
         self.proj = nn.Linear(dim, dim)
         self.proj_drop = nn.Dropout(proj_drop)
+
+    def _window_attention(self, q, k, v, window_size: int) -> torch.Tensor:
+        batch, _, tokens, _ = q.shape
+        side = math.isqrt(tokens)
+        windows_per_side = side // window_size
+        window_area = window_size * window_size
+
+        def partition(tensor):
+            tensor = tensor.reshape(batch, self.num_heads, side, side, self.head_dim)
+            tensor = tensor.reshape(
+                batch,
+                self.num_heads,
+                windows_per_side,
+                window_size,
+                windows_per_side,
+                window_size,
+                self.head_dim,
+            )
+            return tensor.permute(0, 2, 4, 1, 3, 5, 6).reshape(
+                batch * windows_per_side * windows_per_side,
+                self.num_heads,
+                window_area,
+                self.head_dim,
+            )
+
+        q_windows = partition(q)
+        k_windows = partition(k)
+        v_windows = partition(v)
+
+        if self.fused_attn:
+            attended = F.scaled_dot_product_attention(
+                q_windows,
+                k_windows,
+                v_windows,
+                dropout_p=self.attn_drop.p if self.training else 0.,
+            )
+        else:
+            q_windows = q_windows * self.scale
+            attn = q_windows @ k_windows.transpose(-2, -1)
+            attn = attn.softmax(dim=-1)
+            attn = self.attn_drop(attn)
+            attended = attn @ v_windows
+
+        attended = attended.reshape(
+            batch,
+            windows_per_side,
+            windows_per_side,
+            self.num_heads,
+            window_size,
+            window_size,
+            self.head_dim,
+        )
+        return attended.permute(0, 3, 1, 4, 2, 5, 6).reshape(batch, self.num_heads, tokens, self.head_dim)
         
-    def forward(self, x: torch.Tensor, rope=None) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, rope=None, window_size: int = 0) -> torch.Tensor:
         B, N, C = x.shape
         qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, self.head_dim).permute(2, 0, 3, 1, 4)
         q, k, v = qkv.unbind(0)
@@ -83,7 +139,15 @@ class Attention(nn.Module):
             q = rope(q)
             k = rope(k)
 
-        if self.fused_attn:
+        use_window_attention = (
+            window_size is not None
+            and window_size > 0
+            and math.isqrt(N) ** 2 == N
+            and math.isqrt(N) % window_size == 0
+        )
+        if use_window_attention:
+            x = self._window_attention(q, k, v, window_size)
+        elif self.fused_attn:
             x = F.scaled_dot_product_attention(
                 q, k, v,
                 dropout_p=self.attn_drop.p if self.training else 0.,
@@ -395,6 +459,9 @@ class LightningDiTBlock(nn.Module):
         hidden_size,
         num_heads,
         mlp_ratio=4.0,
+        ffn_type="mlp",
+        ffn_local_kernel_size=3,
+        ffn_local_mixer_depth=1,
         use_qknorm=False,
         use_swiglu=False, 
         use_rmsnorm=False,
@@ -423,17 +490,16 @@ class LightningDiTBlock(nn.Module):
         
         # Initialize MLP layer
         mlp_hidden_dim = int(hidden_size * mlp_ratio)
-        approx_gelu = lambda: nn.GELU(approximate="tanh")
-        if use_swiglu:
-            # here we did not use SwiGLU from xformers because it is not compatible with torch.compile for now.
-            self.mlp = SwiGLUFFN(hidden_size, int(2/3 * mlp_hidden_dim))
-        else:
-            self.mlp = Mlp(
-                in_features=hidden_size,
-                hidden_features=mlp_hidden_dim,
-                act_layer=approx_gelu,
-                drop=0
-            )
+        self.ffn_type = normalize_ffn_type(ffn_type, use_swiglu=use_swiglu)
+        self.mlp = build_ffn(
+            self.ffn_type,
+            in_features=hidden_size,
+            hidden_features=mlp_hidden_dim,
+            out_features=hidden_size,
+            drop=0.0,
+            local_kernel_size=ffn_local_kernel_size,
+            local_mixer_depth=ffn_local_mixer_depth,
+        )
             
         # Initialize AdaLN modulation
         if wo_shift:
@@ -448,18 +514,52 @@ class LightningDiTBlock(nn.Module):
             )
         self.wo_shift = wo_shift
 
-    @torch.compile
-    def forward(self, x, c, feat_rope=None):
+    def _split_modulation(self, c):
         if self.wo_shift:
             scale_msa, gate_msa, scale_mlp, gate_mlp = self.adaLN_modulation(c).chunk(4, dim=1)
             shift_msa = None
             shift_mlp = None
         else:
             shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.adaLN_modulation(c).chunk(6, dim=1)
-            
-        x = x + gate_msa.unsqueeze(1) * self.attn(modulate(self.norm1(x), shift_msa, scale_msa), rope=feat_rope)
-        x = x + gate_mlp.unsqueeze(1) * self.mlp(modulate(self.norm2(x), shift_mlp, scale_mlp))
+        return shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp
+
+    def _apply_mlp_branch(self, x, c):
+        _, _, _, shift_mlp, scale_mlp, gate_mlp = self._split_modulation(c)
+        return x + gate_mlp.unsqueeze(1) * self.mlp(modulate(self.norm2(x), shift_mlp, scale_mlp))
+
+    def _apply_recursive_mlp_branch(self, x, c, ffn_inner_conditions=None):
+        if not ffn_inner_conditions:
+            return self._apply_mlp_branch(x, c)
+        for inner_c in ffn_inner_conditions:
+            x = self._apply_mlp_branch(x, inner_c)
         return x
+
+    def _forward_impl(self, x, c, feat_rope=None, attn_window_size=0, ffn_inner_conditions=None):
+        shift_msa, scale_msa, gate_msa, _, _, _ = self._split_modulation(c)
+
+        x = x + gate_msa.unsqueeze(1) * self.attn(
+            modulate(self.norm1(x), shift_msa, scale_msa),
+            rope=feat_rope,
+            window_size=attn_window_size,
+        )
+        return self._apply_recursive_mlp_branch(x, c, ffn_inner_conditions=ffn_inner_conditions)
+
+    @torch.compile
+    def _forward_global(self, x, c, feat_rope=None):
+        return self._forward_impl(x, c, feat_rope=feat_rope, attn_window_size=0)
+
+    def forward(self, x, c, feat_rope=None, attn_window_size=0, ffn_inner_conditions=None):
+        if (ffn_inner_conditions is None or len(ffn_inner_conditions) == 0) and (
+            attn_window_size is None or attn_window_size <= 0
+        ):
+            return self._forward_global(x, c, feat_rope=feat_rope)
+        return self._forward_impl(
+            x,
+            c,
+            feat_rope=feat_rope,
+            attn_window_size=attn_window_size,
+            ffn_inner_conditions=ffn_inner_conditions,
+        )
     
 class DiTBlock(nn.Module):
     """
@@ -471,8 +571,13 @@ class DiTBlock(nn.Module):
         self.attn = Attention(hidden_size, num_heads=num_heads, qkv_bias=True, **block_kwargs)
         self.norm2 = nn.LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6)
         mlp_hidden_dim = int(hidden_size * mlp_ratio)
-        approx_gelu = lambda: nn.GELU(approximate="tanh")
-        self.mlp = Mlp(in_features=hidden_size, hidden_features=mlp_hidden_dim, act_layer=approx_gelu, drop=0)
+        self.mlp = build_ffn(
+            "mlp",
+            in_features=hidden_size,
+            hidden_features=mlp_hidden_dim,
+            out_features=hidden_size,
+            drop=0.0,
+        )
         self.adaLN_modulation = nn.Sequential(
             nn.SiLU(),
             nn.Linear(hidden_size, 6 * hidden_size, bias=True)
@@ -523,11 +628,18 @@ class DiT(nn.Module):
         learn_sigma=False,
         use_qknorm=False,
         use_swiglu=False,
+        ffn_type="mlp",
+        ffn_local_kernel_size=3,
+        ffn_local_mixer_depth=1,
+        recur_attn_window_size=0,
+        recur_attn_start_step=1,
+        recur_attn_mode="all",
         use_rope=False,
         use_rmsnorm=False,
         wo_shift=False,
         max_recursion_steps=1,
         hidden_state_recursion=False,
+        ffn_inner_recursion_steps=1,
         do_analysis=False,
     ):
         super().__init__()
@@ -538,6 +650,13 @@ class DiT(nn.Module):
         self.num_heads = num_heads
         self.use_rope = use_rope
         self.use_rmsnorm = use_rmsnorm
+        self.ffn_type = normalize_ffn_type(ffn_type, use_swiglu=use_swiglu)
+        self.ffn_local_kernel_size = ffn_local_kernel_size
+        self.ffn_local_mixer_depth = ffn_local_mixer_depth
+        self.recur_attn_window_size = recur_attn_window_size
+        self.recur_attn_start_step = recur_attn_start_step
+        self.recur_attn_mode = str(recur_attn_mode).lower()
+        self.ffn_inner_recursion_steps = max(int(ffn_inner_recursion_steps), 1)
 
         self.x_embedder = PatchEmbed(input_size, patch_size, in_channels, hidden_size, bias=True)
 
@@ -560,6 +679,9 @@ class DiT(nn.Module):
             self.t_embedder = ContinuousTimestepEmbedder(hidden_size=hidden_size, max_recursion_steps=max_recursion_steps)
             # self.t_embedder = ContinuousTimestepEmbedder_withoutdk(hidden_size=hidden_size, max_recursion_steps=max_recursion_steps)
             self.do_recursion = True
+        self.ffn_inner_step_embedder = None
+        if self.ffn_inner_recursion_steps > 1:
+            self.ffn_inner_step_embedder = OriginalTimestepEmbedder(hidden_size=hidden_size)
 
         self.y_embedder = LabelEmbedder(num_classes, hidden_size, class_dropout_prob)
         num_patches = self.x_embedder.num_patches
@@ -585,8 +707,11 @@ class DiT(nn.Module):
             LightningDiTBlock(hidden_size, 
                      num_heads, 
                      mlp_ratio=mlp_ratio, 
+                     ffn_type=self.ffn_type,
+                     ffn_local_kernel_size=self.ffn_local_kernel_size,
+                     ffn_local_mixer_depth=self.ffn_local_mixer_depth,
                      use_qknorm=use_qknorm, 
-                     use_swiglu=use_swiglu, 
+                     use_swiglu=False,
                      use_rmsnorm=use_rmsnorm,
                      wo_shift=wo_shift,
                      ) for _ in range(depth)
@@ -650,6 +775,10 @@ class DiT(nn.Module):
         # Initialize timestep embedding MLP:
         nn.init.normal_(self.t_embedder.mlp[0].weight, std=0.02)
         nn.init.normal_(self.t_embedder.mlp[2].weight, std=0.02)
+        if self.ffn_inner_step_embedder is not None:
+            nn.init.normal_(self.ffn_inner_step_embedder.mlp[0].weight, std=0.02)
+            nn.init.constant_(self.ffn_inner_step_embedder.mlp[2].weight, 0)
+            nn.init.constant_(self.ffn_inner_step_embedder.mlp[2].bias, 0)
         # Zero-out adaLN modulation layers in DiT blocks:
         for block in self.blocks:
             nn.init.constant_(block.adaLN_modulation[-1].weight, 0)
@@ -731,6 +860,24 @@ class DiT(nn.Module):
         record.update(cls._stat_dict(rms_delta, "layer_rms_delta"))
         return record
 
+    def _build_ffn_inner_conditions(self, c, t):
+        if self.ffn_inner_step_embedder is None or self.ffn_inner_recursion_steps <= 1:
+            return None
+
+        positions = torch.linspace(
+            0.0,
+            1.0,
+            self.ffn_inner_recursion_steps,
+            device=t.device,
+            dtype=torch.float32,
+        ).tolist()
+
+        inner_conditions = []
+        for r_progress in positions:
+            r = torch.full_like(t, r_progress * 1000.0, dtype=torch.float32)
+            inner_conditions.append(c + self.ffn_inner_step_embedder(r))
+        return inner_conditions
+
     def forward(
         self,
         x,
@@ -742,6 +889,7 @@ class DiT(nn.Module):
         last_recur=None,
         recur_start=0.0,
         recur_end=1.0,
+        recur_step_index=0,
         track_recur_alpha=False,
         track_layer_drift=False,
         force_drop_ids=None,
@@ -851,9 +999,30 @@ class DiT(nn.Module):
             h_norm = self.norm_recur(h)
             shift, scale = self.recur_modulation(c).chunk(2, dim=1)
             delta = modulate(h_norm, shift, scale)
+            recur_attn_window_size = 0
+            if (
+                self.recur_attn_window_size > 0
+                and recur_step_index is not None
+                and recur_step_index >= self.recur_attn_start_step
+            ):
+                recur_attn_window_size = self.recur_attn_window_size
+            num_recur_blocks = max(e - s, 1)
+            late_window_start = s + (num_recur_blocks // 2)
+            ffn_inner_conditions = self._build_ffn_inner_conditions(c, t)
             for layer_index, block in enumerate(self.blocks[s:e], start=s):
                 before = delta
-                delta = block(delta, c)
+                layer_attn_window_size = recur_attn_window_size
+                local_layer_index = layer_index - s
+                if self.recur_attn_mode == "alternate" and local_layer_index % 2 == 0:
+                    layer_attn_window_size = 0
+                elif self.recur_attn_mode == "late" and layer_index < late_window_start:
+                    layer_attn_window_size = 0
+                delta = block(
+                    delta,
+                    c,
+                    attn_window_size=layer_attn_window_size,
+                    ffn_inner_conditions=ffn_inner_conditions,
+                )
                 if track_layer_drift:
                     self._last_layer_drift_stats.append(
                         self._layer_drift_record(before, delta, layer_index, "recur_delta")
