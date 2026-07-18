@@ -23,11 +23,28 @@ CHECKPOINT_ARCH_FIELDS = (
     "model",
     "image_size",
     "num_classes",
+    "mlp_ratio",
     "ffn_type",
     "use_swiglu",
     "ffn_local_kernel_size",
     "ffn_local_mixer_depth",
     "ffn_inner_recursion_steps",
+    "recur_embed_mode",
+    "recur_block_mode",
+    "recur_adapter_ratio",
+    "recur_memory_mode",
+    "recur_memory_scale_init",
+    "recur_memory_scale_learned",
+    "num_memory_tokens",
+    "num_width_slots",
+    "ffn_channel_slots",
+    "attn_width_mult",
+    "attn_num_heads",
+    "channel_state_slots",
+    "channel_state_mixer",
+    "channel_state_mix_every",
+    "channel_state_mixer_per_layer",
+    "channel_state_mixer_per_recur",
 )
 
 
@@ -124,6 +141,11 @@ def main(args):
                 "Auto-downloaded checkpoints only support the default MLP FFN. "
                 "Pass --ckpt when sampling a model trained with a custom ffn_type."
             )
+        if args.mlp_ratio != 4.0:
+            raise ValueError(
+                "Auto-downloaded checkpoints only support mlp_ratio=4.0. "
+                "Pass --ckpt when sampling a checkpoint trained with a custom mlp_ratio."
+            )
         if args.ffn_inner_recursion_steps != 1:
             raise ValueError(
                 "Auto-downloaded checkpoints only support ffn_inner_recursion_steps=1. "
@@ -135,10 +157,27 @@ def main(args):
     model = DiT_models[args.model](
         input_size=latent_size,
         num_classes=args.num_classes,
+        mlp_ratio=args.mlp_ratio,
         ffn_type=args.ffn_type,
         ffn_local_kernel_size=args.ffn_local_kernel_size,
         ffn_local_mixer_depth=args.ffn_local_mixer_depth,
         ffn_inner_recursion_steps=args.ffn_inner_recursion_steps,
+        recur_embed_mode=args.recur_embed_mode,
+        recur_block_mode=args.recur_block_mode,
+        recur_adapter_ratio=args.recur_adapter_ratio,
+        recur_memory_mode=args.recur_memory_mode,
+        recur_memory_scale_init=args.recur_memory_scale_init,
+        recur_memory_scale_learned=args.recur_memory_scale_learned,
+        num_memory_tokens=args.num_memory_tokens,
+        num_width_slots=args.num_width_slots,
+        ffn_channel_slots=args.ffn_channel_slots,
+        attn_width_mult=args.attn_width_mult,
+        attn_num_heads=args.attn_num_heads,
+        channel_state_slots=args.channel_state_slots,
+        channel_state_mixer=args.channel_state_mixer,
+        channel_state_mix_every=args.channel_state_mix_every,
+        channel_state_mixer_per_layer=args.channel_state_mixer_per_layer,
+        channel_state_mixer_per_recur=args.channel_state_mixer_per_recur,
     ).to(device)
     # Auto-download a pre-trained model or load a custom DiT checkpoint from train.py:
     ckpt_path = args.ckpt or f"DiT-XL-2-{args.image_size}x{args.image_size}.pt"
@@ -185,6 +224,7 @@ if __name__ == "__main__":
     parser.add_argument("--vae", type=str, choices=["ema", "mse"], default="mse")
     parser.add_argument("--image-size", type=int, choices=[256, 512], default=256)
     parser.add_argument("--num-classes", type=int, default=1000)
+    parser.add_argument("--mlp-ratio", type=float, default=4.0, help="Expansion ratio for transformer MLP hidden dimensions.")
     parser.add_argument("--cfg-scale", type=float, default=4.0)
     parser.add_argument("--num-sampling-steps", type=int, default=250)
     parser.add_argument("--seed", type=int, default=0)
@@ -215,6 +255,38 @@ if __name__ == "__main__":
         default=1,
         help="How many shared FFN inner-loop updates to run inside each recurrent hidden-state block step.",
     )
+    parser.add_argument("--recur-embed-mode", type=str, choices=["current", "discrete_all", "discrete_recur", "discrete_attn"], default="current",
+                        help="Recursion conditioning: current continuous t+k+dk, learned discrete k everywhere, learned k in recursive update only, or learned k in recursive attention only.")
+    parser.add_argument("--recur-block-mode", type=str, choices=["full", "mlp_only", "mlp_adapter", "attention_only"], default="full",
+                        help="Operator used inside hidden-state recursion blocks: full attention+MLP, MLP only, MLP plus small adapter, or attention only.")
+    parser.add_argument("--recur-adapter-ratio", type=float, default=0.5,
+                        help="Hidden expansion ratio for the small recurrent adapter used by --recur-block-mode mlp_adapter.")
+    parser.add_argument("--recur-memory-mode", type=str, choices=["none", "linear_plain", "linear_gated"], default="none",
+                        help="Cross-recursion fast-weight memory: disabled, plain linear attention cache, or gamma-gated cache updates.")
+    parser.add_argument("--recur-memory-scale-init", type=float, default=0.0,
+                        help="Initial gamma for gated recurrent linear-memory cache updates.")
+    parser.add_argument("--recur-memory-scale-learned", type=str2bool, default=True,
+                        help="Learn the gated recurrent memory update scale. Only used by --recur-memory-mode linear_gated.")
+    parser.add_argument("--num-memory-tokens", type=int, default=0,
+                        help="Number of learned persistent memory tokens prepended to the recurrent hidden state.")
+    parser.add_argument("--num-width-slots", type=int, default=1,
+                        help="Number of shared-parameter horizontal width slots per image token.")
+    parser.add_argument("--ffn-channel-slots", type=int, default=1,
+                        help="Number of shared-weight FFN channel-slot passes per transformer block.")
+    parser.add_argument("--attn-width-mult", type=float, default=1.0,
+                        help="Multiplier for the internal QKV/O attention width while keeping residual hidden size fixed.")
+    parser.add_argument("--attn-num-heads", type=int, default=0,
+                        help="Internal attention head count. 0 keeps the model default num_heads.")
+    parser.add_argument("--channel-state-slots", type=int, default=1,
+                        help="Number of persistent shared-block channel-state streams per sample.")
+    parser.add_argument("--channel-state-mixer", type=str2bool, default=False,
+                        help="Mix persistent channel-state streams after transformer blocks.")
+    parser.add_argument("--channel-state-mix-every", type=int, default=1,
+                        help="Apply channel-state mixer after every N transformer blocks.")
+    parser.add_argument("--channel-state-mixer-per-layer", type=str2bool, default=False,
+                        help="Use separate channel-state mixer weights for each transformer layer.")
+    parser.add_argument("--channel-state-mixer-per-recur", type=str2bool, default=False,
+                        help="Use separate channel-state mixer weights for each recursion step.")
     parser.add_argument("--use-swiglu", type=str2bool, default=False, help="Backward-compatible alias for --ffn-type swiglu.")
     args = parser.parse_args()
     main(args)

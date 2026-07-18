@@ -22,6 +22,17 @@ def mean_flat(tensor):
     return tensor.mean(dim=list(range(1, len(tensor.shape))))
 
 
+def _reduce_stream_loss_to_batch(loss, batch_size):
+    if not th.is_tensor(loss) or loss.shape[0] == batch_size:
+        return loss
+    if loss.shape[0] % batch_size != 0:
+        raise RuntimeError(
+            f"Cannot reduce hidden-stream loss with batch {loss.shape[0]} to batch {batch_size}."
+        )
+    stream_count = loss.shape[0] // batch_size
+    return loss.reshape(batch_size, stream_count, *loss.shape[1:]).mean(dim=1)
+
+
 def _normalize_k_schedule_name(schedule):
     return str(schedule).strip().lower().replace("-", "_")
 
@@ -95,9 +106,65 @@ def _build_k_split_grid(
     return k_values, dk_values
 
 
+def _normalize_recursion_step_schedule(schedule):
+    return str(schedule).strip().lower().replace("-", "_")
+
+
+def timestep_recursion_depths(
+    t,
+    num_timesteps,
+    average_depth,
+    delta=0.0,
+    schedule="constant",
+):
+    """
+    Map diffusion timesteps to integer recursion depths.
+
+    ``average_depth`` is the midpoint of the schedule. With ``delta > 0``,
+    ``early`` gives more recursion to low timestep indices and ``late`` gives
+    more recursion to high timestep indices.
+    """
+    schedule = _normalize_recursion_step_schedule(schedule)
+    average_depth = float(average_depth)
+    delta = float(delta)
+
+    if schedule in {"constant", "none"} or delta == 0.0:
+        depths = th.full_like(t, average_depth, dtype=th.float32)
+    elif schedule in {"early", "late"}:
+        denom = max(int(num_timesteps) - 1, 1)
+        t_frac = t.to(dtype=th.float32) / float(denom)
+        direction = 1.0 - 2.0 * t_frac
+        if schedule == "late":
+            direction = -direction
+        depths = average_depth + delta * direction
+    else:
+        raise ValueError(
+            f"Unknown recursion_step_schedule '{schedule}'. "
+            "Choose one of: constant, early, late."
+        )
+
+    return depths.round().clamp(min=1).to(dtype=th.long)
+
+
+def max_timestep_recursion_depth(average_depth, delta=0.0, schedule="constant"):
+    schedule = _normalize_recursion_step_schedule(schedule)
+    average_depth = float(average_depth)
+    delta = abs(float(delta))
+    if schedule in {"constant", "none"} or delta == 0.0:
+        return max(1, int(round(average_depth)))
+    if schedule not in {"early", "late"}:
+        raise ValueError(
+            f"Unknown recursion_step_schedule '{schedule}'. "
+            "Choose one of: constant, early, late."
+        )
+    return max(1, int(math.ceil(average_depth + delta)))
+
+
 _RECURSION_TRAINING_KWARGS = {
     "recursive_weight",
     "max_recursion_steps",
+    "recursion_step_delta",
+    "recursion_step_schedule",
     "hidden_state_recursion",
     "stochastic_depth",
     "lambda_distill",
@@ -486,6 +553,8 @@ class GaussianDiffusion:
 
         max_depth = model_kwargs.get("max_recursion_steps", 1)
         outside_recursion_steps = model_kwargs.get("outside_recursion_steps", 1)
+        recursion_step_delta = model_kwargs.get("recursion_step_delta", 0.0)
+        recursion_step_schedule = model_kwargs.get("recursion_step_schedule", "constant")
         hidden_state_recursion = model_kwargs.get("hidden_state_recursion", False)
         k_schedule = model_kwargs.get("k_schedule", "uniform")
         k_schedule_power = model_kwargs.get("k_schedule_power", 2.0)
@@ -515,6 +584,14 @@ class GaussianDiffusion:
         # Designate recursion interval
         if t[0] < t_c_low[0] or t[0] > t_c_up[0]:
             max_depth = outside_recursion_steps
+        else:
+            max_depth = int(timestep_recursion_depths(
+                t[:1],
+                self.num_timesteps,
+                max_depth,
+                delta=recursion_step_delta,
+                schedule=recursion_step_schedule,
+            )[0].item())
 
         k_values, dk_values = _build_k_split_grid(
             max_depth,
@@ -531,6 +608,8 @@ class GaussianDiffusion:
             step_kwargs = model_kwargs.copy()
             step_kwargs.pop("max_recursion_steps", None) # Clean up
             step_kwargs.pop("outside_recursion_steps", None)
+            step_kwargs.pop("recursion_step_delta", None)
+            step_kwargs.pop("recursion_step_schedule", None)
             step_kwargs.pop("cutoff_time_up", None) # Clean up
             step_kwargs.pop("cutoff_time_low", None) # Clean up
             step_kwargs.pop("k_schedule", None)
@@ -566,9 +645,9 @@ class GaussianDiffusion:
                     model_input = None
                     h_input = prev_hidden # No detach needed in inference
                 else:
-                    # Fallback: Pixel-space recursion
-                    model_input = prev_pred_xstart
-                    h_input = None
+                    # Token-state recursion through the normal shared blocks.
+                    model_input = None
+                    h_input = prev_hidden
 
             step_kwargs.pop("hidden_state_recursion", None) # Clean up
             prev_hidden_for_drift = prev_hidden
@@ -1191,6 +1270,8 @@ class GaussianDiffusion:
         recursive_weight = model_kwargs.get("recursive_weight", 1.0)
         stochastic_depth = model_kwargs.get("stochastic_depth", False)
         max_depth = model_kwargs.get("max_recursion_steps", 1)
+        recursion_step_delta = model_kwargs.get("recursion_step_delta", 0.0)
+        recursion_step_schedule = model_kwargs.get("recursion_step_schedule", "constant")
         k_schedule = model_kwargs.get("k_schedule", "random_uniform")
         k_schedule_power = model_kwargs.get("k_schedule_power", 2.0)
         k_schedule_beta_a = model_kwargs.get("k_schedule_beta_a", 2.0)
@@ -1220,11 +1301,20 @@ class GaussianDiffusion:
         recursion_consistency_clip = float(model_kwargs.get("recursion_consistency_clip", 0.0))
         # detach_between_recursions = model_kwargs.get("detach_between_recursions", False)
 
+        scheduled_depths = timestep_recursion_depths(
+            t,
+            self.num_timesteps,
+            max_depth,
+            delta=recursion_step_delta,
+            schedule=recursion_step_schedule,
+        )
+        scheduled_depth = int(scheduled_depths.to(dtype=th.float32).mean().round().clamp(min=1).item())
+
         # # STOCHASTIC DEPTH
-        if max_depth > 1 and stochastic_depth:
-            current_batch_depth = random.randint(1, max_depth)
+        if scheduled_depth > 1 and stochastic_depth:
+            current_batch_depth = random.randint(1, scheduled_depth)
         else:
-            current_batch_depth = max_depth
+            current_batch_depth = scheduled_depth
 
         k_values, dk_values = _build_k_split_grid(
             current_batch_depth,
@@ -1278,7 +1368,7 @@ class GaussianDiffusion:
                 if hidden_state_recursion:
                     model_input, h_input = None, prev_hidden
                 else:
-                    model_input, h_input = prev_pred_x0, None
+                    model_input, h_input = None, prev_hidden
 
             last_recur = (recur_step == current_batch_depth - 1)
             model_output, current_hidden = model(model_input, t, **current_kwargs, hidden_state=h_input, last_recur=last_recur)
@@ -1310,8 +1400,8 @@ class GaussianDiffusion:
                 else:
                     prev_pred_x0 = model_output
 
+            prev_hidden = current_hidden
             if hidden_state_recursion:
-                prev_hidden = current_hidden
                 recurrent_hidden_states.append(current_hidden)
 
         # final_training_loss = total_loss / weight_sum
@@ -1327,6 +1417,9 @@ class GaussianDiffusion:
             teacher_h = F.normalize(teacher_hidden, dim=-1)
             cos_sim = (student_h * teacher_h).sum(dim=-1)
             distill_loss_hidden = mean_flat(1.0 - cos_sim)
+            distill_loss_hidden = _reduce_stream_loss_to_batch(
+                distill_loss_hidden, final_loss.shape[0]
+            )
 
         recursion_consistency_loss = th.zeros_like(final_loss)
         if (
@@ -1430,6 +1523,9 @@ class GaussianDiffusion:
 
             if consistency_terms:
                 recursion_consistency_loss = th.stack(consistency_terms, dim=0).mean(dim=0)
+                recursion_consistency_loss = _reduce_stream_loss_to_batch(
+                    recursion_consistency_loss, final_loss.shape[0]
+                )
                 if recursion_consistency_clip > 0.0:
                     recursion_consistency_loss = recursion_consistency_loss.clamp(max=recursion_consistency_clip)
 

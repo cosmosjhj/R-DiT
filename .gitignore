@@ -6,5 +6,6 @@ classify_image_graph_def.pb
 /pretrained_models/
 /eval_tmp/__pycache__/
 /scripts/
+/.cache/
 *.pyc
 *.npz

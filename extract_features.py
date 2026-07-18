@@ -28,7 +28,7 @@ import logging
 import os
 from tqdm import tqdm
 
-from models import DiT_models
+from models.models import DiT_models
 from diffusion import create_diffusion
 from diffusers.models import AutoencoderKL
 

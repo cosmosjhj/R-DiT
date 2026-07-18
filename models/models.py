@@ -57,23 +57,30 @@ class Attention(nn.Module):
         norm_layer: nn.Module = nn.LayerNorm,
         fused_attn: bool = True,
         use_rmsnorm: bool = False,
+        attn_width_mult: float = 1.0,
+        attn_num_heads: int = 0,
     ) -> None:
         super().__init__()
-        assert dim % num_heads == 0, 'dim should be divisible by num_heads'
-        
-        self.num_heads = num_heads
-        self.head_dim = dim // num_heads
+        self.num_heads = int(attn_num_heads) if int(attn_num_heads) > 0 else num_heads
+        attn_dim = int(round(dim * float(attn_width_mult)))
+        attn_dim = max(attn_dim, self.num_heads)
+        if attn_dim % self.num_heads != 0:
+            attn_dim = ((attn_dim + self.num_heads - 1) // self.num_heads) * self.num_heads
+
+        self.dim = dim
+        self.attn_dim = attn_dim
+        self.head_dim = self.attn_dim // self.num_heads
         self.scale = self.head_dim ** -0.5
         self.fused_attn = fused_attn
         
         if use_rmsnorm:
             norm_layer = RMSNorm
             
-        self.qkv = nn.Linear(dim, dim * 3, bias=qkv_bias)
+        self.qkv = nn.Linear(dim, self.attn_dim * 3, bias=qkv_bias)
         self.q_norm = norm_layer(self.head_dim) if qk_norm else nn.Identity()
         self.k_norm = norm_layer(self.head_dim) if qk_norm else nn.Identity()
         self.attn_drop = nn.Dropout(attn_drop)
-        self.proj = nn.Linear(dim, dim)
+        self.proj = nn.Linear(self.attn_dim, dim)
         self.proj_drop = nn.Dropout(proj_drop)
 
     def _window_attention(self, q, k, v, window_size: int) -> torch.Tensor:
@@ -115,7 +122,7 @@ class Attention(nn.Module):
             q_windows = q_windows * self.scale
             attn = q_windows @ k_windows.transpose(-2, -1)
             attn = attn.softmax(dim=-1)
-            attn = self.attn_drop(attn)
+            attn = self.attn.attn_drop(attn)
             attended = attn @ v_windows
 
         attended = attended.reshape(
@@ -159,7 +166,7 @@ class Attention(nn.Module):
             attn = self.attn_drop(attn)
             x = attn @ v
 
-        x = x.transpose(1, 2).reshape(B, N, C)
+        x = x.transpose(1, 2).reshape(B, N, self.attn_dim)
         x = self.proj(x)
         x = self.proj_drop(x)
         return x
@@ -462,6 +469,11 @@ class LightningDiTBlock(nn.Module):
         ffn_type="mlp",
         ffn_local_kernel_size=3,
         ffn_local_mixer_depth=1,
+        ffn_channel_slots=1,
+        attn_width_mult=1.0,
+        attn_num_heads=0,
+        use_recur_adapter=False,
+        recur_adapter_ratio=0.5,
         use_qknorm=False,
         use_swiglu=False, 
         use_rmsnorm=False,
@@ -485,12 +497,15 @@ class LightningDiTBlock(nn.Module):
             qkv_bias=True,
             qk_norm=use_qknorm,
             use_rmsnorm=use_rmsnorm,
+            attn_width_mult=attn_width_mult,
+            attn_num_heads=attn_num_heads,
             **block_kwargs
         )
         
         # Initialize MLP layer
         mlp_hidden_dim = int(hidden_size * mlp_ratio)
         self.ffn_type = normalize_ffn_type(ffn_type, use_swiglu=use_swiglu)
+        self.ffn_channel_slots = max(int(ffn_channel_slots), 1)
         self.mlp = build_ffn(
             self.ffn_type,
             in_features=hidden_size,
@@ -513,6 +528,18 @@ class LightningDiTBlock(nn.Module):
                 nn.Linear(hidden_size, 6 * hidden_size, bias=True)
             )
         self.wo_shift = wo_shift
+        if self.ffn_channel_slots > 1:
+            self.ffn_channel_slot_embed = nn.Parameter(torch.zeros(self.ffn_channel_slots, hidden_size))
+            self.ffn_channel_slot_logits = nn.Parameter(torch.zeros(self.ffn_channel_slots))
+            nn.init.normal_(self.ffn_channel_slot_embed, std=0.02)
+        else:
+            self.register_parameter("ffn_channel_slot_embed", None)
+            self.register_parameter("ffn_channel_slot_logits", None)
+        self.recur_adapter = (
+            ConditionedSwiGLURecurrentController(hidden_size, mlp_ratio=recur_adapter_ratio)
+            if use_recur_adapter
+            else None
+        )
 
     def _split_modulation(self, c):
         if self.wo_shift:
@@ -524,8 +551,19 @@ class LightningDiTBlock(nn.Module):
         return shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp
 
     def _apply_mlp_branch(self, x, c):
-        _, _, _, shift_mlp, scale_mlp, gate_mlp = self._split_modulation(c)
-        return x + gate_mlp.unsqueeze(1) * self.mlp(modulate(self.norm2(x), shift_mlp, scale_mlp))
+        norm_x = self.norm2(x)
+        if self.ffn_channel_slots <= 1:
+            _, _, _, shift_mlp, scale_mlp, gate_mlp = self._split_modulation(c)
+            return x + gate_mlp.unsqueeze(1) * self.mlp(modulate(norm_x, shift_mlp, scale_mlp))
+
+        delta = 0.0
+        slot_weights = self.ffn_channel_slot_logits.softmax(dim=0).to(dtype=norm_x.dtype)
+        for slot_weight, slot_embed in zip(slot_weights, self.ffn_channel_slot_embed):
+            slot_c = c + slot_embed.unsqueeze(0)
+            _, _, _, shift_mlp, scale_mlp, gate_mlp = self._split_modulation(slot_c)
+            slot_delta = gate_mlp.unsqueeze(1) * self.mlp(modulate(norm_x, shift_mlp, scale_mlp))
+            delta = delta + slot_weight * slot_delta
+        return x + delta
 
     def _apply_recursive_mlp_branch(self, x, c, ffn_inner_conditions=None):
         if not ffn_inner_conditions:
@@ -534,22 +572,315 @@ class LightningDiTBlock(nn.Module):
             x = self._apply_mlp_branch(x, inner_c)
         return x
 
-    def _forward_impl(self, x, c, feat_rope=None, attn_window_size=0, ffn_inner_conditions=None):
+    def _apply_attention_branch(self, x, c, feat_rope=None, attn_window_size=0):
         shift_msa, scale_msa, gate_msa, _, _, _ = self._split_modulation(c)
-
-        x = x + gate_msa.unsqueeze(1) * self.attn(
+        return x + gate_msa.unsqueeze(1) * self.attn(
             modulate(self.norm1(x), shift_msa, scale_msa),
             rope=feat_rope,
             window_size=attn_window_size,
         )
-        return self._apply_recursive_mlp_branch(x, c, ffn_inner_conditions=ffn_inner_conditions)
+
+    def _linear_memory_qkv(self, x, c):
+        shift_msa, scale_msa, _, _, _, _ = self._split_modulation(c)
+        x = modulate(self.norm1(x), shift_msa, scale_msa)
+        b, n, _ = x.shape
+        qkv = self.attn.qkv(x).reshape(
+            b, n, 3, self.attn.num_heads, self.attn.head_dim
+        ).permute(2, 0, 3, 1, 4)
+        q, k, v = qkv.unbind(0)
+        q = self.attn.q_norm(q)
+        k = self.attn.k_norm(k)
+        return q, k, v
+
+    def linear_memory_write(self, x, c):
+        _, k, v = self._linear_memory_qkv(x, c)
+        k = F.elu(k) + 1.0
+        kv = torch.matmul(k.transpose(-2, -1), v)
+        k_sum = k.sum(dim=-2)
+        return kv, k_sum
+
+    def _apply_linear_memory_attention_branch(
+        self,
+        x,
+        c,
+        memory_cache,
+        eps=1e-6,
+    ):
+        shift_msa, scale_msa, gate_msa, _, _, _ = self._split_modulation(c)
+        x_mod = modulate(self.norm1(x), shift_msa, scale_msa)
+        b, n, _ = x_mod.shape
+        qkv = self.attn.qkv(x_mod).reshape(
+            b, n, 3, self.attn.num_heads, self.attn.head_dim
+        ).permute(2, 0, 3, 1, 4)
+        q, k, v = qkv.unbind(0)
+        q = F.elu(self.attn.q_norm(q)) + 1.0
+        k = F.elu(self.attn.k_norm(k)) + 1.0
+        new_cache = (torch.matmul(k.transpose(-2, -1), v), k.sum(dim=-2))
+
+        if memory_cache is None:
+            attn_out = torch.zeros(
+                b, n, self.attn.attn_dim, device=x.device, dtype=x.dtype
+            )
+        else:
+            kv_cache, k_sum_cache = memory_cache
+            read = torch.matmul(q, kv_cache)
+            denom = torch.matmul(q, k_sum_cache.unsqueeze(-1)).clamp_min(eps)
+            read = read / denom
+            attn_out = read.transpose(1, 2).reshape(b, n, self.attn.attn_dim)
+            attn_out = self.attn.proj_drop(self.attn.proj(attn_out))
+
+        x = x + gate_msa.unsqueeze(1) * attn_out
+        return x, new_cache
+
+    def forward_with_linear_memory(
+        self,
+        x,
+        c,
+        memory_cache,
+        ffn_inner_conditions=None,
+        recur_block_mode="full",
+        mlp_c=None,
+    ):
+        mode = str(recur_block_mode).lower()
+        mlp_c = c if mlp_c is None else mlp_c
+        if mode in {"full", "attention_only", "mlp_only", "mlp_adapter"}:
+            x, new_cache = self._apply_linear_memory_attention_branch(
+                x, c, memory_cache
+            )
+        else:
+            raise ValueError(f"Unknown recur_block_mode: {recur_block_mode}")
+        if mode in {"full", "mlp_only", "mlp_adapter"}:
+            x = self._apply_recursive_mlp_branch(x, mlp_c, ffn_inner_conditions=ffn_inner_conditions)
+        if mode == "mlp_adapter":
+            if self.recur_adapter is None:
+                raise RuntimeError("recur_block_mode='mlp_adapter' requires use_recur_adapter=True.")
+            x = self.recur_adapter(x, c)
+        return x, new_cache
+
+    def _apply_attention_with_linear_memory_overlay(
+        self,
+        x,
+        c,
+        memory_cache,
+        feat_rope=None,
+        attn_window_size=0,
+        eps=1e-6,
+    ):
+        shift_msa, scale_msa, gate_msa, _, _, _ = self._split_modulation(c)
+        x_mod = modulate(self.norm1(x), shift_msa, scale_msa)
+        b, n, _ = x_mod.shape
+        qkv = self.attn.qkv(x_mod).reshape(
+            b, n, 3, self.attn.num_heads, self.attn.head_dim
+        ).permute(2, 0, 3, 1, 4)
+        q, k, v = qkv.unbind(0)
+        q = self.attn.q_norm(q)
+        k = self.attn.k_norm(k)
+
+        q_mem = F.elu(q) + 1.0
+        k_mem = F.elu(k) + 1.0
+        new_cache = (torch.matmul(k_mem.transpose(-2, -1), v), k_mem.sum(dim=-2))
+
+        q_self, k_self = q, k
+        if feat_rope is not None:
+            q_self = feat_rope(q_self)
+            k_self = feat_rope(k_self)
+
+        use_window_attention = (
+            attn_window_size is not None
+            and attn_window_size > 0
+            and math.isqrt(n) ** 2 == n
+            and math.isqrt(n) % attn_window_size == 0
+        )
+        if use_window_attention:
+            attended = self.attn._window_attention(q_self, k_self, v, attn_window_size)
+        elif self.attn.fused_attn:
+            attended = F.scaled_dot_product_attention(
+                q_self,
+                k_self,
+                v,
+                dropout_p=self.attn.attn_drop.p if self.training else 0.,
+            )
+        else:
+            q_self = q_self * self.attn.scale
+            attn = q_self @ k_self.transpose(-2, -1)
+            attn = attn.softmax(dim=-1)
+            attn = self.attn.attn_drop(attn)
+            attended = attn @ v
+
+        if memory_cache is not None:
+            kv_cache, k_sum_cache = memory_cache
+            read = torch.matmul(q_mem, kv_cache)
+            denom = torch.matmul(q_mem, k_sum_cache.unsqueeze(-1)).clamp_min(eps)
+            attended = attended + (read / denom)
+
+        attn_out = attended.transpose(1, 2).reshape(b, n, self.attn.attn_dim)
+        attn_out = self.attn.proj_drop(self.attn.proj(attn_out))
+        x = x + gate_msa.unsqueeze(1) * attn_out
+        return x, new_cache
+
+    def forward_with_linear_memory_overlay(
+        self,
+        x,
+        c,
+        memory_cache,
+        feat_rope=None,
+        attn_window_size=0,
+        ffn_inner_conditions=None,
+        recur_block_mode="full",
+        mlp_c=None,
+    ):
+        mode = str(recur_block_mode).lower()
+        mlp_c = c if mlp_c is None else mlp_c
+        new_cache = None
+        if mode in {"full", "attention_only"}:
+            x, new_cache = self._apply_attention_with_linear_memory_overlay(
+                x,
+                c,
+                memory_cache,
+                feat_rope=feat_rope,
+                attn_window_size=attn_window_size,
+            )
+        elif mode not in {"mlp_only", "mlp_adapter"}:
+            raise ValueError(f"Unknown recur_block_mode: {recur_block_mode}")
+        if mode in {"full", "mlp_only", "mlp_adapter"}:
+            x = self._apply_recursive_mlp_branch(x, mlp_c, ffn_inner_conditions=ffn_inner_conditions)
+        if mode == "mlp_adapter":
+            if self.recur_adapter is None:
+                raise RuntimeError("recur_block_mode='mlp_adapter' requires use_recur_adapter=True.")
+            x = self.recur_adapter(x, c)
+        if new_cache is None:
+            new_cache = self.linear_memory_write(x, c)
+        return x, new_cache
+
+    def _apply_attention_with_softmax_memory_stack(
+        self,
+        x,
+        c,
+        memory_cache,
+        feat_rope=None,
+        attn_window_size=0,
+    ):
+        shift_msa, scale_msa, gate_msa, _, _, _ = self._split_modulation(c)
+        x_mod = modulate(self.norm1(x), shift_msa, scale_msa)
+        b, n, _ = x_mod.shape
+        qkv = self.attn.qkv(x_mod).reshape(
+            b, n, 3, self.attn.num_heads, self.attn.head_dim
+        ).permute(2, 0, 3, 1, 4)
+        q, k, v = qkv.unbind(0)
+        q = self.attn.q_norm(q)
+        k = self.attn.k_norm(k)
+
+        if feat_rope is not None:
+            q = feat_rope(q)
+            k = feat_rope(k)
+
+        new_cache = (k, v)
+        if memory_cache is None:
+            k_all, v_all = k, v
+        else:
+            k_prev, v_prev = memory_cache
+            k_all = torch.cat([k_prev, k], dim=-2)
+            v_all = torch.cat([v_prev, v], dim=-2)
+
+        use_window_attention = (
+            memory_cache is None
+            and attn_window_size is not None
+            and attn_window_size > 0
+            and math.isqrt(n) ** 2 == n
+            and math.isqrt(n) % attn_window_size == 0
+        )
+        if use_window_attention:
+            attended = self.attn._window_attention(q, k, v, attn_window_size)
+        elif self.attn.fused_attn:
+            attended = F.scaled_dot_product_attention(
+                q,
+                k_all,
+                v_all,
+                dropout_p=self.attn.attn_drop.p if self.training else 0.,
+            )
+        else:
+            q = q * self.attn.scale
+            attn = q @ k_all.transpose(-2, -1)
+            attn = attn.softmax(dim=-1)
+            attn = self.attn.attn_drop(attn)
+            attended = attn @ v_all
+
+        attn_out = attended.transpose(1, 2).reshape(b, n, self.attn.attn_dim)
+        attn_out = self.attn.proj_drop(self.attn.proj(attn_out))
+        x = x + gate_msa.unsqueeze(1) * attn_out
+        return x, new_cache
+
+    def forward_with_softmax_memory_stack(
+        self,
+        x,
+        c,
+        memory_cache,
+        feat_rope=None,
+        attn_window_size=0,
+        ffn_inner_conditions=None,
+        recur_block_mode="full",
+        mlp_c=None,
+    ):
+        mode = str(recur_block_mode).lower()
+        mlp_c = c if mlp_c is None else mlp_c
+        new_cache = None
+        if mode in {"full", "attention_only"}:
+            x, new_cache = self._apply_attention_with_softmax_memory_stack(
+                x,
+                c,
+                memory_cache,
+                feat_rope=feat_rope,
+                attn_window_size=attn_window_size,
+            )
+        elif mode not in {"mlp_only", "mlp_adapter"}:
+            raise ValueError(f"Unknown recur_block_mode: {recur_block_mode}")
+        if mode in {"full", "mlp_only", "mlp_adapter"}:
+            x = self._apply_recursive_mlp_branch(x, mlp_c, ffn_inner_conditions=ffn_inner_conditions)
+        if mode == "mlp_adapter":
+            if self.recur_adapter is None:
+                raise RuntimeError("recur_block_mode='mlp_adapter' requires use_recur_adapter=True.")
+            x = self.recur_adapter(x, c)
+        return x, new_cache
+
+    def _forward_impl(
+        self,
+        x,
+        c,
+        feat_rope=None,
+        attn_window_size=0,
+        ffn_inner_conditions=None,
+        recur_block_mode="full",
+        mlp_c=None,
+    ):
+        mode = str(recur_block_mode).lower()
+        mlp_c = c if mlp_c is None else mlp_c
+        if mode in {"full", "attention_only"}:
+            x = self._apply_attention_branch(x, c, feat_rope=feat_rope, attn_window_size=attn_window_size)
+        if mode in {"full", "mlp_only", "mlp_adapter"}:
+            x = self._apply_recursive_mlp_branch(x, mlp_c, ffn_inner_conditions=ffn_inner_conditions)
+        if mode == "mlp_adapter":
+            if self.recur_adapter is None:
+                raise RuntimeError("recur_block_mode='mlp_adapter' requires use_recur_adapter=True.")
+            x = self.recur_adapter(x, c)
+        elif mode not in {"full", "mlp_only", "attention_only"}:
+            raise ValueError(f"Unknown recur_block_mode: {recur_block_mode}")
+        return x
 
     @torch.compile
     def _forward_global(self, x, c, feat_rope=None):
         return self._forward_impl(x, c, feat_rope=feat_rope, attn_window_size=0)
 
-    def forward(self, x, c, feat_rope=None, attn_window_size=0, ffn_inner_conditions=None):
-        if (ffn_inner_conditions is None or len(ffn_inner_conditions) == 0) and (
+    def forward(
+        self,
+        x,
+        c,
+        feat_rope=None,
+        attn_window_size=0,
+        ffn_inner_conditions=None,
+        recur_block_mode="full",
+        mlp_c=None,
+    ):
+        if mlp_c is None and recur_block_mode == "full" and (ffn_inner_conditions is None or len(ffn_inner_conditions) == 0) and (
             attn_window_size is None or attn_window_size <= 0
         ):
             return self._forward_global(x, c, feat_rope=feat_rope)
@@ -559,6 +890,8 @@ class LightningDiTBlock(nn.Module):
             feat_rope=feat_rope,
             attn_window_size=attn_window_size,
             ffn_inner_conditions=ffn_inner_conditions,
+            recur_block_mode=recur_block_mode,
+            mlp_c=mlp_c,
         )
     
 class DiTBlock(nn.Module):
@@ -640,6 +973,24 @@ class DiT(nn.Module):
         max_recursion_steps=1,
         hidden_state_recursion=False,
         ffn_inner_recursion_steps=1,
+        recur_embed_mode="current",
+        recur_block_mode="full",
+        recur_adapter_ratio=0.5,
+        num_memory_tokens=0,
+        num_width_slots=1,
+        ffn_channel_slots=1,
+        attn_width_mult=1.0,
+        attn_num_heads=0,
+        channel_state_slots=1,
+        channel_state_mixer=False,
+        channel_state_mix_every=1,
+        channel_state_mixer_per_layer=False,
+        channel_state_mixer_per_recur=False,
+        recur_memory_mode="none",
+        recur_memory_scale_init=0.0,
+        recur_memory_scale_learned=True,
+        recur_softmax_memory_mode="none",
+        recur_softmax_memory_max_blocks=0,
         do_analysis=False,
     ):
         super().__init__()
@@ -656,7 +1007,43 @@ class DiT(nn.Module):
         self.recur_attn_window_size = recur_attn_window_size
         self.recur_attn_start_step = recur_attn_start_step
         self.recur_attn_mode = str(recur_attn_mode).lower()
+        self.max_recursion_steps = max(int(max_recursion_steps), 1)
         self.ffn_inner_recursion_steps = max(int(ffn_inner_recursion_steps), 1)
+        self.recur_embed_mode = str(recur_embed_mode).lower()
+        if self.recur_embed_mode not in {"current", "discrete_all", "discrete_recur", "discrete_attn"}:
+            raise ValueError(f"Unknown recur_embed_mode: {recur_embed_mode}")
+        self.recur_block_mode = str(recur_block_mode).lower()
+        if self.recur_block_mode not in {"full", "mlp_only", "mlp_adapter", "attention_only"}:
+            raise ValueError(f"Unknown recur_block_mode: {recur_block_mode}")
+        self.recur_adapter_ratio = float(recur_adapter_ratio)
+        self.num_memory_tokens = max(int(num_memory_tokens), 0)
+        self.num_width_slots = max(int(num_width_slots), 1)
+        self.ffn_channel_slots = max(int(ffn_channel_slots), 1)
+        self.attn_width_mult = float(attn_width_mult)
+        self.attn_num_heads = int(attn_num_heads)
+        self.channel_state_slots = max(int(channel_state_slots), 1)
+        self.channel_state_mixer = bool(channel_state_mixer)
+        self.channel_state_mix_every = max(int(channel_state_mix_every), 1)
+        self.channel_state_mixer_per_layer = bool(channel_state_mixer_per_layer)
+        self.channel_state_mixer_per_recur = bool(channel_state_mixer_per_recur)
+        self.recur_memory_mode = str(recur_memory_mode).lower()
+        recur_memory_aliases = {
+            "linear_accum": "linear_plain",
+            "linear_prev_only": "linear_plain",
+            "plain": "linear_plain",
+            "gated": "linear_gated",
+            "overlay": "linear_overlay",
+            "gated_overlay": "linear_gated_overlay",
+        }
+        self.recur_memory_mode = recur_memory_aliases.get(self.recur_memory_mode, self.recur_memory_mode)
+        if self.recur_memory_mode not in {"none", "linear_plain", "linear_gated", "linear_overlay", "linear_gated_overlay"}:
+            raise ValueError(f"Unknown recur_memory_mode: {recur_memory_mode}")
+        self.recur_memory_scale_init = float(recur_memory_scale_init)
+        self.recur_memory_scale_learned = bool(recur_memory_scale_learned)
+        self.recur_softmax_memory_mode = str(recur_softmax_memory_mode).lower()
+        if self.recur_softmax_memory_mode not in {"none", "kv_stack"}:
+            raise ValueError(f"Unknown recur_softmax_memory_mode: {recur_softmax_memory_mode}")
+        self.recur_softmax_memory_max_blocks = max(int(recur_softmax_memory_max_blocks), 0)
 
         self.x_embedder = PatchEmbed(input_size, patch_size, in_channels, hidden_size, bias=True)
 
@@ -671,13 +1058,23 @@ class DiT(nn.Module):
         #     self.t_embedder = TimestepEmbedder(hidden_size=hidden_size, max_recursion_steps=max_recursion_steps)
         #     self.do_recursion = True
 
-        # Ablation E: Continuous Step Embedding (ACTIVE)
+        # Ablation E: Continuous Step Embedding (ACTIVE by default).
+        # Discrete modes use a t-only embedder plus a learned recursion-index embedding.
         if max_recursion_steps == 1:
             self.t_embedder = OriginalTimestepEmbedder(hidden_size=hidden_size)
+            self.recur_k_embedder = None
             self.do_recursion = False
-        else:
+        elif self.recur_embed_mode == "current":
             self.t_embedder = ContinuousTimestepEmbedder(hidden_size=hidden_size, max_recursion_steps=max_recursion_steps)
             # self.t_embedder = ContinuousTimestepEmbedder_withoutdk(hidden_size=hidden_size, max_recursion_steps=max_recursion_steps)
+            self.recur_k_embedder = None
+            self.do_recursion = True
+        else:
+            self.t_embedder = OriginalTimestepEmbedder(hidden_size=hidden_size)
+            self.recur_k_embedder = nn.Embedding(
+                self.max_recursion_steps,
+                self.t_embedder.frequency_embedding_size,
+            )
             self.do_recursion = True
         self.ffn_inner_step_embedder = None
         if self.ffn_inner_recursion_steps > 1:
@@ -687,6 +1084,29 @@ class DiT(nn.Module):
         num_patches = self.x_embedder.num_patches
         # Will use fixed sin-cos embedding:
         self.pos_embed = nn.Parameter(torch.zeros(1, num_patches, hidden_size), requires_grad=False)
+        if self.num_memory_tokens > 0:
+            self.memory_tokens = nn.Parameter(torch.zeros(1, self.num_memory_tokens, hidden_size))
+        else:
+            self.register_parameter("memory_tokens", None)
+        if self.num_width_slots > 1:
+            self.width_slot_embed = nn.Parameter(torch.zeros(1, 1, self.num_width_slots, hidden_size))
+        else:
+            self.register_parameter("width_slot_embed", None)
+        if self.channel_state_slots > 1:
+            self.channel_state_embed = nn.Parameter(torch.zeros(1, self.channel_state_slots, 1, hidden_size))
+            self.channel_state_merge_logits = nn.Parameter(torch.zeros(self.channel_state_slots))
+            if self.channel_state_mixer:
+                mixer_recur = self.max_recursion_steps if self.channel_state_mixer_per_recur else 1
+                mixer_layers = depth if self.channel_state_mixer_per_layer else 1
+                mixer = torch.eye(self.channel_state_slots).view(1, 1, self.channel_state_slots, self.channel_state_slots)
+                mixer = mixer.repeat(mixer_recur, mixer_layers, 1, 1)
+                self.channel_state_mixer_weight = nn.Parameter(mixer)
+            else:
+                self.register_parameter("channel_state_mixer_weight", None)
+        else:
+            self.register_parameter("channel_state_embed", None)
+            self.register_parameter("channel_state_merge_logits", None)
+            self.register_parameter("channel_state_mixer_weight", None)
 
         # self.blocks = nn.ModuleList([
         #     DiTBlock(hidden_size, num_heads, mlp_ratio=mlp_ratio) for _ in range(depth)
@@ -694,7 +1114,12 @@ class DiT(nn.Module):
 
          # use rotary position encoding, borrow from EVA
         if self.use_rope:
-            half_head_dim = hidden_size // num_heads // 2
+            attn_heads = self.attn_num_heads if self.attn_num_heads > 0 else num_heads
+            attn_dim = int(round(hidden_size * self.attn_width_mult))
+            attn_dim = max(attn_dim, attn_heads)
+            if attn_dim % attn_heads != 0:
+                attn_dim = ((attn_dim + attn_heads - 1) // attn_heads) * attn_heads
+            half_head_dim = attn_dim // attn_heads // 2
             hw_seq_len = input_size // patch_size
             self.feat_rope = VisionRotaryEmbeddingFast(
                 dim=half_head_dim,
@@ -710,6 +1135,11 @@ class DiT(nn.Module):
                      ffn_type=self.ffn_type,
                      ffn_local_kernel_size=self.ffn_local_kernel_size,
                      ffn_local_mixer_depth=self.ffn_local_mixer_depth,
+                     ffn_channel_slots=self.ffn_channel_slots,
+                     attn_width_mult=self.attn_width_mult,
+                     attn_num_heads=self.attn_num_heads,
+                     use_recur_adapter=self.recur_block_mode == "mlp_adapter",
+                     recur_adapter_ratio=self.recur_adapter_ratio,
                      use_qknorm=use_qknorm, 
                      use_swiglu=False,
                      use_rmsnorm=use_rmsnorm,
@@ -745,6 +1175,14 @@ class DiT(nn.Module):
             nn.SiLU(),
             nn.Linear(hidden_size, 1, bias=True), 
         )
+        if self.recur_memory_mode not in {"linear_gated", "linear_gated_overlay"}:
+            self.register_parameter("recur_memory_scale", None)
+        elif self.recur_memory_scale_learned:
+            self.recur_memory_scale = nn.Parameter(torch.tensor(float(recur_memory_scale_init)))
+        else:
+            self.register_buffer("recur_memory_scale", torch.tensor(float(recur_memory_scale_init)))
+        self._recur_memory_cache = None
+        self._recur_softmax_memory_cache = None
         
         self.initialize_weights()
 
@@ -771,6 +1209,14 @@ class DiT(nn.Module):
 
         # Initialize label embedding table:
         nn.init.normal_(self.y_embedder.embedding_table.weight, std=0.02)
+        if self.memory_tokens is not None:
+            nn.init.normal_(self.memory_tokens, std=0.02)
+        if self.width_slot_embed is not None:
+            nn.init.normal_(self.width_slot_embed, std=0.02)
+        if self.channel_state_embed is not None:
+            nn.init.normal_(self.channel_state_embed, std=0.02)
+        if self.recur_k_embedder is not None:
+            nn.init.normal_(self.recur_k_embedder.weight, std=0.02)
 
         # Initialize timestep embedding MLP:
         nn.init.normal_(self.t_embedder.mlp[0].weight, std=0.02)
@@ -860,6 +1306,194 @@ class DiT(nn.Module):
         record.update(cls._stat_dict(rms_delta, "layer_rms_delta"))
         return record
 
+    def _expand_width_slots(self, x):
+        if self.num_width_slots <= 1:
+            return x
+        b, n, d = x.shape
+        x = x.unsqueeze(2) + self.width_slot_embed.expand(b, n, -1, -1)
+        return x.reshape(b, n * self.num_width_slots, d)
+
+    def _merge_width_slots(self, x):
+        if self.num_width_slots <= 1:
+            return x
+        b, n_slots, d = x.shape
+        n = self.x_embedder.num_patches
+        if n_slots != n * self.num_width_slots:
+            raise ValueError(
+                f"Expected {n * self.num_width_slots} image width-slot tokens, got {n_slots}."
+            )
+        return x.reshape(b, n, self.num_width_slots, d).mean(dim=2)
+
+    def _expand_channel_state_slots(self, x, c):
+        if self.channel_state_slots <= 1:
+            return x, c
+        b, n, d = x.shape
+        s = self.channel_state_slots
+        slot_embed = self.channel_state_embed.to(dtype=x.dtype)
+        x = x.unsqueeze(1) + slot_embed
+        x = x.reshape(b * s, n, d)
+        c = c.unsqueeze(1) + slot_embed.squeeze(2).to(dtype=c.dtype)
+        c = c.reshape(b * s, d)
+        return x, c
+
+    def _expand_channel_condition(self, c):
+        if self.channel_state_slots <= 1:
+            return c
+        b, d = c.shape
+        slot_embed = self.channel_state_embed.squeeze(2).to(dtype=c.dtype)
+        return (c.unsqueeze(1) + slot_embed).reshape(b * self.channel_state_slots, d)
+
+    def _expand_channel_vector(self, value, reference):
+        if self.channel_state_slots <= 1 or not torch.is_tensor(value):
+            return value
+        value = value.to(device=reference.device)
+        if value.ndim == 0:
+            value = value.expand(reference.shape[0] // self.channel_state_slots)
+        return value.repeat_interleave(self.channel_state_slots, dim=0)
+
+    def _merge_channel_state_slots(self, x, batch_size):
+        if self.channel_state_slots <= 1:
+            return x
+        b_slots, n, d = x.shape
+        s = self.channel_state_slots
+        if b_slots != batch_size * s:
+            raise ValueError(
+                f"Expected {batch_size * s} channel-state streams, got {b_slots}."
+            )
+        slot_weights = self.channel_state_merge_logits.softmax(dim=0).to(dtype=x.dtype)
+        x = x.reshape(batch_size, s, n, d)
+        return (x * slot_weights.view(1, s, 1, 1)).sum(dim=1)
+
+    @staticmethod
+    def _index_to_int(value, default=0):
+        if value is None:
+            return default
+        if torch.is_tensor(value):
+            return int(value.detach().flatten()[0].item())
+        return int(value)
+
+    def _mix_channel_state_slots(self, x, batch_size, layer_index=None, recur_step_index=None):
+        if (
+            self.channel_state_slots <= 1
+            or self.channel_state_mixer_weight is None
+            or (layer_index is not None and (layer_index + 1) % self.channel_state_mix_every != 0)
+        ):
+            return x
+        b_slots, n, d = x.shape
+        s = self.channel_state_slots
+        if b_slots != batch_size * s:
+            raise ValueError(
+                f"Expected {batch_size * s} channel-state streams, got {b_slots}."
+            )
+        x = x.reshape(batch_size, s, n, d)
+        recur_idx = 0
+        layer_idx = 0
+        if self.channel_state_mixer_per_recur:
+            recur_idx = self._index_to_int(recur_step_index)
+            recur_idx = max(0, min(recur_idx, self.channel_state_mixer_weight.shape[0] - 1))
+        if self.channel_state_mixer_per_layer:
+            layer_idx = self._index_to_int(layer_index)
+            layer_idx = max(0, min(layer_idx, self.channel_state_mixer_weight.shape[1] - 1))
+        mixer = self.channel_state_mixer_weight[recur_idx, layer_idx].to(dtype=x.dtype)
+        x = torch.einsum("bsnd,os->bond", x, mixer)
+        return x.reshape(batch_size * s, n, d)
+
+    def _recur_memory_enabled(self):
+        return self.recur_memory_mode != "none" and self.hidden_state_recursion
+
+    def _recur_softmax_memory_enabled(self):
+        return self.recur_softmax_memory_mode != "none" and self.hidden_state_recursion
+
+    def _reset_recur_softmax_memory_cache(self):
+        self._recur_softmax_memory_cache = [None for _ in self.blocks]
+
+    def _clear_recur_softmax_memory_cache(self):
+        self._recur_softmax_memory_cache = None
+
+    def _update_recur_softmax_memory(self, layer_index, new_cache, should_write=True):
+        if (
+            not should_write
+            or new_cache is None
+            or not self._recur_softmax_memory_enabled()
+            or self._recur_softmax_memory_cache is None
+        ):
+            return
+        old_cache = self._recur_softmax_memory_cache[layer_index]
+        if old_cache is None:
+            k_cache, v_cache = new_cache
+        else:
+            k_cache = torch.cat([old_cache[0], new_cache[0]], dim=-2)
+            v_cache = torch.cat([old_cache[1], new_cache[1]], dim=-2)
+        max_blocks = self.recur_softmax_memory_max_blocks
+        if max_blocks > 0:
+            block_tokens = new_cache[0].shape[-2]
+            max_tokens = max_blocks * block_tokens
+            k_cache = k_cache[:, :, -max_tokens:]
+            v_cache = v_cache[:, :, -max_tokens:]
+        self._recur_softmax_memory_cache[layer_index] = (k_cache, v_cache)
+
+    def _recur_any_memory_enabled(self):
+        return self._recur_memory_enabled() or self._recur_softmax_memory_enabled()
+
+    def _reset_recur_memory_cache(self):
+        self._recur_memory_cache = [None for _ in self.blocks]
+
+    def _clear_recur_memory_cache(self):
+        self._recur_memory_cache = None
+
+    def _write_recur_memory(self, block, layer_index, x, c, should_write=True):
+        if (
+            not should_write
+            or not self._recur_memory_enabled()
+            or self._recur_memory_cache is None
+        ):
+            return
+        self._update_recur_memory(layer_index, block.linear_memory_write(x, c), should_write=True)
+
+    def _recur_memory_write_scale(self, reference):
+        if self.recur_memory_mode not in {"linear_gated", "linear_gated_overlay"}:
+            return None
+        return self.recur_memory_scale.to(dtype=reference.dtype, device=reference.device)
+
+    def _update_recur_memory(self, layer_index, new_cache, should_write=True):
+        if (
+            not should_write
+            or new_cache is None
+            or not self._recur_memory_enabled()
+            or self._recur_memory_cache is None
+        ):
+            return
+        write_scale = self._recur_memory_write_scale(new_cache[0])
+        if write_scale is not None:
+            new_cache = (write_scale * new_cache[0], write_scale * new_cache[1])
+        old_cache = self._recur_memory_cache[layer_index]
+        if old_cache is None:
+            self._recur_memory_cache[layer_index] = new_cache
+        else:
+            self._recur_memory_cache[layer_index] = (
+                old_cache[0] + new_cache[0],
+                old_cache[1] + new_cache[1],
+            )
+
+    def _discrete_recur_index(self, t, recur_step_index):
+        if torch.is_tensor(recur_step_index):
+            k_idx = recur_step_index.to(device=t.device, dtype=torch.long)
+            if k_idx.ndim == 0:
+                k_idx = k_idx.expand_as(t)
+            else:
+                k_idx = k_idx.reshape_as(t)
+        else:
+            k_idx = torch.full_like(t, int(recur_step_index), dtype=torch.long)
+        return k_idx.clamp(min=0, max=self.max_recursion_steps - 1)
+
+    def _discrete_recur_timestep_embedding(self, t, recur_step_index):
+        if self.recur_k_embedder is None:
+            return None
+        k_idx = self._discrete_recur_index(t, recur_step_index)
+        t_freq = self.t_embedder.timestep_embedding(t, self.t_embedder.frequency_embedding_size)
+        tk_freq = t_freq + self.recur_k_embedder(k_idx)
+        return self.t_embedder.mlp(tk_freq)
+
     def _build_ffn_inner_conditions(self, c, t):
         if self.ffn_inner_step_embedder is None or self.ffn_inner_recursion_steps <= 1:
             return None
@@ -913,19 +1547,43 @@ class DiT(nn.Module):
         if x is not None:
             # (N, D)
             x_tokens = self.x_embedder(x) + self.pos_embed
+            x_tokens = self._expand_width_slots(x_tokens)
+            if self.memory_tokens is not None:
+                mem = self.memory_tokens.expand(x_tokens.shape[0], -1, -1)
+                x_tokens = torch.cat([mem, x_tokens], dim=1)
 
         # Ablation A
         # t_emb = self.t_embedder(t)
 
         # Ablation B, C, D, E
-        if self.do_recursion:
-            # t_emb = self.t_embedder(t, k)
+        if self.do_recursion and self.recur_embed_mode == "current":
+            # Current continuous mode: t, continuous k, and dk are fused in the timestep embedder.
             t_emb = self.t_embedder(t, k, dk)
+            tk_emb = None
         else:
             t_emb = self.t_embedder(t)
+            tk_emb = self._discrete_recur_timestep_embedding(t, recur_step_index) if self.do_recursion else None
 
         y_emb = self.y_embedder(y, self.training, force_drop_ids=force_drop_ids)  # (N, D)
-        c = t_emb + y_emb
+        c_t = t_emb + y_emb
+        c_tk = c_t if tk_emb is None else tk_emb + y_emb
+        if self.recur_embed_mode in {"current", "discrete_all"}:
+            c = c_tk
+        else:
+            c = c_t
+        base_batch_size = c.shape[0]
+        if x is not None:
+            x_tokens, block_c = self._expand_channel_state_slots(x_tokens, c)
+        else:
+            block_c = self._expand_channel_condition(c)
+        block_c_t = self._expand_channel_condition(c_t)
+        block_c_tk = self._expand_channel_condition(c_tk)
+        block_t = self._expand_channel_vector(t, block_c)
+        block_dk = self._expand_channel_vector(dk, block_c)
+        if hidden_state is None and self._recur_memory_enabled():
+            self._reset_recur_memory_cache()
+        if hidden_state is None and self._recur_softmax_memory_enabled():
+            self._reset_recur_softmax_memory_cache()
 
         self._last_recur_alpha_stats = None
         alpha = None
@@ -937,12 +1595,18 @@ class DiT(nn.Module):
             )
         )
         if should_compute_alpha:
-            alpha = torch.sigmoid(self.recur_step_gate(c)).unsqueeze(1)  # (N,1,1)
+            if self.recur_embed_mode in {"discrete_recur", "discrete_all"}:
+                gate_c = block_c_tk
+            elif self.recur_embed_mode == "discrete_attn":
+                gate_c = block_c_t
+            else:
+                gate_c = block_c
+            alpha = torch.sigmoid(self.recur_step_gate(gate_c)).unsqueeze(1)  # (N,1,1)
             if track_recur_alpha:
                 with torch.no_grad():
                     alpha_for_stats = alpha.detach()
-                    if torch.is_tensor(dk):
-                        dk_for_stats = dk.to(
+                    if torch.is_tensor(block_dk):
+                        dk_for_stats = block_dk.to(
                             device=alpha_for_stats.device,
                             dtype=alpha_for_stats.dtype,
                         )
@@ -966,10 +1630,32 @@ class DiT(nn.Module):
                     }
 
         if hidden_state is None or (not self.hidden_state_recursion):
-            x = x_tokens
-            for layer_index, block in enumerate(self.blocks[:e]):
+            if hidden_state is None:
+                if x is None:
+                    raise ValueError("DiT.forward requires x or hidden_state.")
+                x = x_tokens
+                normal_blocks = self.blocks[:e]
+                normal_start = 0
+            else:
+                x = hidden_state
+                normal_blocks = self.blocks[s:e]
+                normal_start = s
+            for layer_index, block in enumerate(normal_blocks, start=normal_start):
                 before = x
-                x = block(x, c)
+                if self._recur_softmax_memory_enabled():
+                    x, new_softmax_memory_cache = block.forward_with_softmax_memory_stack(
+                        x,
+                        block_c,
+                        self._recur_softmax_memory_cache[layer_index],
+                        feat_rope=self.feat_rope,
+                        recur_block_mode="full",
+                    )
+                else:
+                    x = block(x, block_c)
+                    new_softmax_memory_cache = None
+                x = self._mix_channel_state_slots(x, base_batch_size, layer_index, recur_step_index)
+                self._update_recur_softmax_memory(layer_index, new_softmax_memory_cache, should_write=not last_recur)
+                self._write_recur_memory(block, layer_index, x, block_c, should_write=not last_recur)
                 if track_layer_drift:
                     self._last_layer_drift_stats.append(
                         self._layer_drift_record(before, x, layer_index, "base")
@@ -996,8 +1682,21 @@ class DiT(nn.Module):
             #         layer_history.append(x.detach().cpu())
 
             # ------- Ablation D, E : Pure Gated Residual (ACTIVE) ---------------
+            if self.recur_embed_mode in {"discrete_recur", "discrete_all"}:
+                recur_c = block_c_tk
+                recur_attn_c = block_c_tk
+                recur_mlp_c = block_c_tk
+            elif self.recur_embed_mode == "discrete_attn":
+                recur_c = block_c_t
+                recur_attn_c = block_c_tk
+                recur_mlp_c = block_c_t
+            else:
+                recur_c = block_c
+                recur_attn_c = block_c
+                recur_mlp_c = block_c
+
             h_norm = self.norm_recur(h)
-            shift, scale = self.recur_modulation(c).chunk(2, dim=1)
+            shift, scale = self.recur_modulation(recur_c).chunk(2, dim=1)
             delta = modulate(h_norm, shift, scale)
             recur_attn_window_size = 0
             if (
@@ -1008,30 +1707,71 @@ class DiT(nn.Module):
                 recur_attn_window_size = self.recur_attn_window_size
             num_recur_blocks = max(e - s, 1)
             late_window_start = s + (num_recur_blocks // 2)
-            ffn_inner_conditions = self._build_ffn_inner_conditions(c, t)
+            ffn_inner_conditions = self._build_ffn_inner_conditions(recur_mlp_c, block_t)
             for layer_index, block in enumerate(self.blocks[s:e], start=s):
                 before = delta
+                new_softmax_memory_cache = None
                 layer_attn_window_size = recur_attn_window_size
                 local_layer_index = layer_index - s
                 if self.recur_attn_mode == "alternate" and local_layer_index % 2 == 0:
                     layer_attn_window_size = 0
                 elif self.recur_attn_mode == "late" and layer_index < late_window_start:
                     layer_attn_window_size = 0
-                delta = block(
-                    delta,
-                    c,
-                    attn_window_size=layer_attn_window_size,
-                    ffn_inner_conditions=ffn_inner_conditions,
-                )
+                if self.recur_softmax_memory_mode == "kv_stack":
+                    delta, new_softmax_memory_cache = block.forward_with_softmax_memory_stack(
+                        delta,
+                        recur_attn_c,
+                        self._recur_softmax_memory_cache[layer_index],
+                        feat_rope=self.feat_rope,
+                        attn_window_size=layer_attn_window_size,
+                        ffn_inner_conditions=ffn_inner_conditions,
+                        recur_block_mode=self.recur_block_mode,
+                        mlp_c=recur_mlp_c,
+                    )
+                    new_memory_cache = None
+                elif self.recur_memory_mode in {"linear_overlay", "linear_gated_overlay"}:
+                    delta, new_memory_cache = block.forward_with_linear_memory_overlay(
+                        delta,
+                        recur_attn_c,
+                        self._recur_memory_cache[layer_index],
+                        feat_rope=self.feat_rope,
+                        attn_window_size=layer_attn_window_size,
+                        ffn_inner_conditions=ffn_inner_conditions,
+                        recur_block_mode=self.recur_block_mode,
+                        mlp_c=recur_mlp_c,
+                    )
+                elif self._recur_memory_enabled():
+                    delta, new_memory_cache = block.forward_with_linear_memory(
+                        delta,
+                        recur_attn_c,
+                        self._recur_memory_cache[layer_index],
+                        ffn_inner_conditions=ffn_inner_conditions,
+                        recur_block_mode=self.recur_block_mode,
+                        mlp_c=recur_mlp_c,
+                    )
+                else:
+                    delta = block(
+                        delta,
+                        recur_attn_c,
+                        attn_window_size=layer_attn_window_size,
+                        ffn_inner_conditions=ffn_inner_conditions,
+                        recur_block_mode=self.recur_block_mode,
+                        mlp_c=recur_mlp_c,
+                    )
+                    new_memory_cache = None
+                    new_softmax_memory_cache = None
+                delta = self._mix_channel_state_slots(delta, base_batch_size, layer_index, recur_step_index)
+                self._update_recur_softmax_memory(layer_index, new_softmax_memory_cache, should_write=not last_recur)
+                self._update_recur_memory(layer_index, new_memory_cache, should_write=not last_recur)
                 if track_layer_drift:
                     self._last_layer_drift_stats.append(
                         self._layer_drift_record(before, delta, layer_index, "recur_delta")
                     )
                 if self.do_analysis:
                     layer_history.append(delta.detach().cpu())
-            delta = self.recur_delta_proj(delta, c)
+            delta = self.recur_delta_proj(delta, recur_c)
             if alpha is None:
-                alpha = torch.sigmoid(self.recur_step_gate(c)).unsqueeze(1)  # (N,1,1)
+                alpha = torch.sigmoid(self.recur_step_gate(recur_c)).unsqueeze(1)  # (N,1,1)
             # controlled residual write
 
             # Ablation D: disretized k
@@ -1053,18 +1793,27 @@ class DiT(nn.Module):
         if last_recur:
             for layer_index, block in enumerate(self.blocks[e:], start=e):
                 before = x
-                x = block(x, c)
+                x = block(x, block_c)
+                x = self._mix_channel_state_slots(x, base_batch_size, layer_index, recur_step_index)
                 if track_layer_drift:
                     self._last_layer_drift_stats.append(
                         self._layer_drift_record(before, x, layer_index, "tail")
                     )
             if self.do_analysis:
                 layer_history.append(x.detach().cpu())
+            x = self._merge_channel_state_slots(x, base_batch_size)
+            if self.num_memory_tokens > 0:
+                x = x[:, self.num_memory_tokens:]
+            x = self._merge_width_slots(x)
             x = self.final_layer(x, c)
             x = self.unpatchify(x)
         else:
             # Return dummy pixels or None to skip the heavy math
             x = None
+        if last_recur and self._recur_memory_enabled():
+            self._clear_recur_memory_cache()
+        if last_recur and self._recur_softmax_memory_enabled():
+            self._clear_recur_softmax_memory_cache()
 
         if self.do_analysis == False:
             return x, raw_hidden

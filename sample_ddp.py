@@ -17,6 +17,7 @@ from models.models import DiT_models
 from models.ffn import FFN_TYPES, normalize_ffn_type
 from download import find_model
 from diffusion import create_diffusion
+from diffusion.gaussian_diffusion import max_timestep_recursion_depth
 from diffusers.models import AutoencoderKL
 from tqdm import tqdm
 import os
@@ -33,11 +34,30 @@ CHECKPOINT_ARCH_FIELDS = (
     "data_name",
     "image_size",
     "num_classes",
+    "mlp_ratio",
     "ffn_type",
     "use_swiglu",
     "ffn_local_kernel_size",
     "ffn_local_mixer_depth",
     "ffn_inner_recursion_steps",
+    "recur_embed_mode",
+    "recur_block_mode",
+    "recur_adapter_ratio",
+    "recur_memory_mode",
+    "recur_memory_scale_init",
+    "recur_memory_scale_learned",
+    "recur_softmax_memory_mode",
+    "recur_softmax_memory_max_blocks",
+    "num_memory_tokens",
+    "num_width_slots",
+    "ffn_channel_slots",
+    "attn_width_mult",
+    "attn_num_heads",
+    "channel_state_slots",
+    "channel_state_mixer",
+    "channel_state_mix_every",
+    "channel_state_mixer_per_layer",
+    "channel_state_mixer_per_recur",
     "max_recursion_steps",
     "hidden_state_recursion",
     "recur_attn_window_size",
@@ -252,6 +272,12 @@ def main(args):
     assert torch.cuda.is_available(), "Sampling with DDP requires at least one GPU. sample.py supports CPU-only usage"
     torch.set_grad_enabled(False)
     args.ffn_type = normalize_ffn_type(args.ffn_type, use_swiglu=args.use_swiglu)
+    args.recursion_step_schedule = args.recursion_step_schedule.strip().lower().replace("-", "_")
+    args.model_recursion_steps = max_timestep_recursion_depth(
+        args.max_recursion_steps,
+        args.recursion_step_delta,
+        args.recursion_step_schedule,
+    )
 
     # Setup DDP:
     dist.init_process_group("nccl")
@@ -274,6 +300,11 @@ def main(args):
                 "Auto-downloaded checkpoints only support the default MLP FFN. "
                 "Pass --ckpt when sampling a model trained with a custom ffn_type."
             )
+        if args.mlp_ratio != 4.0:
+            raise ValueError(
+                "Auto-downloaded checkpoints only support mlp_ratio=4.0. "
+                "Pass --ckpt when sampling a checkpoint trained with a custom mlp_ratio."
+            )
         if args.ffn_inner_recursion_steps != 1:
             raise ValueError(
                 "Auto-downloaded checkpoints only support ffn_inner_recursion_steps=1. "
@@ -288,15 +319,39 @@ def main(args):
             input_size=latent_size,
             num_classes=args.num_classes,
             learn_sigma=False,
+            mlp_ratio=args.mlp_ratio,
+            use_qknorm=args.use_qknorm,
+            use_swiglu=args.use_swiglu,
             ffn_type=args.ffn_type,
             ffn_local_kernel_size=args.ffn_local_kernel_size,
             ffn_local_mixer_depth=args.ffn_local_mixer_depth,
             recur_attn_window_size=args.recur_attn_window_size,
             recur_attn_start_step=args.recur_attn_start_step,
             recur_attn_mode=args.recur_attn_mode,
-            max_recursion_steps=args.max_recursion_steps,
+            use_rope=args.use_rope,
+            use_rmsnorm=args.use_rmsnorm,
+            wo_shift=args.wo_shift,
+            max_recursion_steps=args.model_recursion_steps,
             hidden_state_recursion=args.hidden_state_recursion,
             ffn_inner_recursion_steps=args.ffn_inner_recursion_steps,
+            recur_embed_mode=args.recur_embed_mode,
+            recur_block_mode=args.recur_block_mode,
+            recur_adapter_ratio=args.recur_adapter_ratio,
+            recur_memory_mode=args.recur_memory_mode,
+            recur_memory_scale_init=args.recur_memory_scale_init,
+            recur_memory_scale_learned=args.recur_memory_scale_learned,
+            recur_softmax_memory_mode=args.recur_softmax_memory_mode,
+            recur_softmax_memory_max_blocks=args.recur_softmax_memory_max_blocks,
+            num_memory_tokens=args.num_memory_tokens,
+            num_width_slots=args.num_width_slots,
+            ffn_channel_slots=args.ffn_channel_slots,
+            attn_width_mult=args.attn_width_mult,
+            attn_num_heads=args.attn_num_heads,
+            channel_state_slots=args.channel_state_slots,
+            channel_state_mixer=args.channel_state_mixer,
+            channel_state_mix_every=args.channel_state_mix_every,
+            channel_state_mixer_per_layer=args.channel_state_mixer_per_layer,
+            channel_state_mixer_per_recur=args.channel_state_mixer_per_recur,
             do_analysis=args.do_hidden_trajectory_analysis,
         ).to(device)
     elif dataset_name == 'cifar10':
@@ -306,15 +361,39 @@ def main(args):
             num_classes=args.num_classes, 
             in_channels=3,
             learn_sigma=False,
+            mlp_ratio=args.mlp_ratio,
+            use_qknorm=args.use_qknorm,
+            use_swiglu=args.use_swiglu,
             ffn_type=args.ffn_type,
             ffn_local_kernel_size=args.ffn_local_kernel_size,
             ffn_local_mixer_depth=args.ffn_local_mixer_depth,
             recur_attn_window_size=args.recur_attn_window_size,
             recur_attn_start_step=args.recur_attn_start_step,
             recur_attn_mode=args.recur_attn_mode,
-            max_recursion_steps=args.max_recursion_steps,
+            use_rope=args.use_rope,
+            use_rmsnorm=args.use_rmsnorm,
+            wo_shift=args.wo_shift,
+            max_recursion_steps=args.model_recursion_steps,
             hidden_state_recursion=args.hidden_state_recursion,
             ffn_inner_recursion_steps=args.ffn_inner_recursion_steps,
+            recur_embed_mode=args.recur_embed_mode,
+            recur_block_mode=args.recur_block_mode,
+            recur_adapter_ratio=args.recur_adapter_ratio,
+            recur_memory_mode=args.recur_memory_mode,
+            recur_memory_scale_init=args.recur_memory_scale_init,
+            recur_memory_scale_learned=args.recur_memory_scale_learned,
+            recur_softmax_memory_mode=args.recur_softmax_memory_mode,
+            recur_softmax_memory_max_blocks=args.recur_softmax_memory_max_blocks,
+            num_memory_tokens=args.num_memory_tokens,
+            num_width_slots=args.num_width_slots,
+            ffn_channel_slots=args.ffn_channel_slots,
+            attn_width_mult=args.attn_width_mult,
+            attn_num_heads=args.attn_num_heads,
+            channel_state_slots=args.channel_state_slots,
+            channel_state_mixer=args.channel_state_mixer,
+            channel_state_mix_every=args.channel_state_mix_every,
+            channel_state_mixer_per_layer=args.channel_state_mixer_per_layer,
+            channel_state_mixer_per_recur=args.channel_state_mixer_per_recur,
         ).to(device)
     # Auto-download a pre-trained model or load a custom DiT checkpoint from train.py:
     ckpt_path = args.ckpt or f"DiT-XL-2-{args.image_size}x{args.image_size}.pt"
@@ -379,6 +458,8 @@ def main(args):
                 y=y, 
                 cfg_scale=args.cfg_scale,
                 max_recursion_steps=args.max_recursion_steps,
+                recursion_step_delta=args.recursion_step_delta,
+                recursion_step_schedule=args.recursion_step_schedule,
                 hidden_state_recursion=args.hidden_state_recursion,
                 cutoff_time_up=args.cutoff_time_up,
                 cutoff_time_low=args.cutoff_time_low,
@@ -391,6 +472,8 @@ def main(args):
             model_kwargs = dict(
                 y=y, 
                 max_recursion_steps=args.max_recursion_steps,
+                recursion_step_delta=args.recursion_step_delta,
+                recursion_step_schedule=args.recursion_step_schedule,
                 hidden_state_recursion=args.hidden_state_recursion,
                 cutoff_time_up=args.cutoff_time_up,
                 cutoff_time_low=args.cutoff_time_low,
@@ -516,6 +599,7 @@ if __name__ == "__main__":
     parser.add_argument("--image-size", type=int, choices=[32, 64, 256, 512], default=32)
     parser.add_argument("--data-name", type=str, default="cifar10")
     parser.add_argument("--num-classes", type=int, default=1000)
+    parser.add_argument("--mlp-ratio", type=float, default=4.0, help="Expansion ratio for transformer MLP hidden dimensions.")
     parser.add_argument("--cfg-scale",  type=float, default=1.5)
     parser.add_argument("--num-sampling-steps", type=int, default=250)
     parser.add_argument("--global-seed", type=int, default=0)
@@ -524,6 +608,7 @@ if __name__ == "__main__":
     parser.add_argument("--ckpt", type=str, default=None,
                         help="Optional path to a DiT checkpoint (default: auto-download a pre-trained DiT-XL/2 model).")
     parser.add_argument("--predict-xstart", type=str2bool, default=False, help="Whether DiT should predict x0 (denoised image) or eps (noise).")
+    parser.add_argument("--use-qknorm", type=str2bool, default=False, help="Apply per-head normalization to query and key tensors before attention.")
     parser.add_argument(
         "--ffn-type",
         type=str,
@@ -549,6 +634,42 @@ if __name__ == "__main__":
         default=1,
         help="How many shared FFN inner-loop updates to run inside each recurrent hidden-state block step.",
     )
+    parser.add_argument("--recur-embed-mode", type=str, choices=["current", "discrete_all", "discrete_recur", "discrete_attn"], default="current",
+                        help="Recursion conditioning: current continuous t+k+dk, learned discrete k everywhere, learned k in recursive update only, or learned k in recursive attention only.")
+    parser.add_argument("--recur-block-mode", type=str, choices=["full", "mlp_only", "mlp_adapter", "attention_only"], default="full",
+                        help="Operator used inside hidden-state recursion blocks: full attention+MLP, MLP only, MLP plus small adapter, or attention only.")
+    parser.add_argument("--recur-adapter-ratio", type=float, default=0.5,
+                        help="Hidden expansion ratio for the small recurrent adapter used by --recur-block-mode mlp_adapter.")
+    parser.add_argument("--recur-memory-mode", type=str, choices=["none", "linear_plain", "linear_gated", "linear_overlay", "linear_gated_overlay"], default="none",
+                        help="Cross-recursion fast-weight memory: disabled, replacement linear attention cache, or self-attention plus linear-memory overlay variants.")
+    parser.add_argument("--recur-memory-scale-init", type=float, default=0.0,
+                        help="Initial gamma for gated recurrent linear-memory cache updates.")
+    parser.add_argument("--recur-memory-scale-learned", type=str2bool, default=True,
+                        help="Learn the gated recurrent memory update scale. Only used by gated recurrent memory modes.")
+    parser.add_argument("--recur-softmax-memory-mode", type=str, choices=["none", "kv_stack"], default="none",
+                        help="Cross-recursion softmax KV memory: none keeps block-wise current-token attention; kv_stack lets current queries attend to cached previous recursion K,V plus current K,V.")
+    parser.add_argument("--recur-softmax-memory-max-blocks", type=int, default=0,
+                        help="Maximum previous recursion blocks kept in the softmax KV cache. 0 keeps all previous blocks.")
+    parser.add_argument("--num-memory-tokens", type=int, default=0,
+                        help="Number of learned persistent memory tokens prepended to the recurrent hidden state.")
+    parser.add_argument("--num-width-slots", type=int, default=1,
+                        help="Number of shared-parameter horizontal width slots per image token.")
+    parser.add_argument("--ffn-channel-slots", type=int, default=1,
+                        help="Number of shared-weight FFN channel-slot passes per transformer block.")
+    parser.add_argument("--attn-width-mult", type=float, default=1.0,
+                        help="Multiplier for the internal QKV/O attention width while keeping residual hidden size fixed.")
+    parser.add_argument("--attn-num-heads", type=int, default=0,
+                        help="Internal attention head count. 0 keeps the model default num_heads.")
+    parser.add_argument("--channel-state-slots", type=int, default=1,
+                        help="Number of persistent shared-block channel-state streams per sample.")
+    parser.add_argument("--channel-state-mixer", type=str2bool, default=False,
+                        help="Mix persistent channel-state streams after transformer blocks.")
+    parser.add_argument("--channel-state-mix-every", type=int, default=1,
+                        help="Apply channel-state mixer after every N transformer blocks.")
+    parser.add_argument("--channel-state-mixer-per-layer", type=str2bool, default=False,
+                        help="Use separate channel-state mixer weights for each transformer layer.")
+    parser.add_argument("--channel-state-mixer-per-recur", type=str2bool, default=False,
+                        help="Use separate channel-state mixer weights for each recursion step.")
     parser.add_argument(
         "--recur-attn-window-size",
         type=int,
@@ -569,7 +690,14 @@ if __name__ == "__main__":
         help="How to apply recursive window attention after the start step: all recurrent blocks, alternating global/window blocks, or late recurrent blocks only.",
     )
     parser.add_argument("--use-swiglu", type=str2bool, default=False, help="Backward-compatible alias for --ffn-type swiglu.")
+    parser.add_argument("--use-rope", type=str2bool, default=False, help="Use rotary positional embeddings in attention.")
+    parser.add_argument("--use-rmsnorm", type=str2bool, default=False, help="Use RMSNorm in place of LayerNorm where supported.")
+    parser.add_argument("--wo-shift", type=str2bool, default=False, help="Disable the adaptive shift term in DiT blocks.")
     parser.add_argument("--max-recursion-steps", type=int, default=1)
+    parser.add_argument("--recursion-step-delta", type=float, default=0.0,
+                        help="Half-range around --max-recursion-steps for timestep-wise recursion depth.")
+    parser.add_argument("--recursion-step-schedule", type=str, choices=["constant", "early", "late"], default="constant",
+                        help="Timestep-wise recursion schedule. early: more recursion for low timestep indices; late: more for high timestep indices.")
     parser.add_argument("--recursive-weight", type=float, default=1.0)
     parser.add_argument("--hidden-state-recursion", type=str2bool, default=False)
     parser.add_argument("--cutoff-time-up", type=float, default=-1)
