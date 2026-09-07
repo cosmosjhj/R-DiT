@@ -601,6 +601,8 @@ class GaussianDiffusion:
             beta_b=k_schedule_beta_b,
             device=t.device,
         )
+        # Transfer the existing grid once, without changing its GPU RNG or values.
+        k_host, dk_host = th.stack((k_values, dk_values)).cpu().tolist()
 
         for recur_step in range(max_depth):
             # Prepare Kwargs for this step
@@ -625,8 +627,8 @@ class GaussianDiffusion:
             # step_kwargs["k"] = th.full_like(t, recur_step, dtype=th.long) # Inject k
 
             # --- NEW 2: Inject continuous ODE variables ---
-            k_float = k_values[recur_step].item()
-            dk_float = dk_values[recur_step].item()
+            k_float = k_host[recur_step]
+            dk_float = dk_host[recur_step]
             step_kwargs["k"] = th.full_like(t, k_float, dtype=th.float32) # Notice dtype=float32
             step_kwargs["dk"] = dk_float
             step_kwargs["recur_step_index"] = recur_step
@@ -1301,14 +1303,25 @@ class GaussianDiffusion:
         recursion_consistency_clip = float(model_kwargs.get("recursion_consistency_clip", 0.0))
         # detach_between_recursions = model_kwargs.get("detach_between_recursions", False)
 
-        scheduled_depths = timestep_recursion_depths(
-            t,
-            self.num_timesteps,
-            max_depth,
-            delta=recursion_step_delta,
-            schedule=recursion_step_schedule,
-        )
-        scheduled_depth = int(scheduled_depths.to(dtype=th.float32).mean().round().clamp(min=1).item())
+        # No device reduction is needed for a constant, exactly representable depth.
+        if (
+            type(max_depth) is int and 1 <= max_depth <= 1024
+            and isinstance(recursion_step_delta, (int, float))
+            and (
+                _normalize_recursion_step_schedule(recursion_step_schedule) in {"constant", "none"}
+                or float(recursion_step_delta) == 0.0
+            )
+        ):
+            scheduled_depth = max_depth
+        else:
+            scheduled_depths = timestep_recursion_depths(
+                t,
+                self.num_timesteps,
+                max_depth,
+                delta=recursion_step_delta,
+                schedule=recursion_step_schedule,
+            )
+            scheduled_depth = int(scheduled_depths.to(dtype=th.float32).mean().round().clamp(min=1).item())
 
         # # STOCHASTIC DEPTH
         if scheduled_depth > 1 and stochastic_depth:
@@ -1324,6 +1337,7 @@ class GaussianDiffusion:
             beta_b=k_schedule_beta_b,
             device=x_start.device,
         )
+        k_host, dk_host = th.stack((k_values, dk_values)).cpu().tolist()
 
         x_t = self.q_sample(x_start, t, noise=noise)
 
@@ -1350,8 +1364,8 @@ class GaussianDiffusion:
 
             # --- NEW CONTINUOUS ODE EXTRACTION ---
             # Extract the random continuous k and step size (dk) for this loop iteration
-            k_float = k_values[recur_step].item()
-            dk_float = dk_values[recur_step].item()
+            k_float = k_host[recur_step]
+            dk_float = dk_host[recur_step]
 
             # Feed the continuous floats into the kwargs (Notice dtype is float32 now!)
             current_kwargs["k"] = th.full_like(t, k_float, dtype=th.float32)
@@ -1457,8 +1471,8 @@ class GaussianDiffusion:
                 if recursion_consistency_detach_input:
                     h_start = h_start.detach()
 
-                k_float = k_values[recur_step].item()
-                dk_float = dk_values[recur_step].item()
+                k_float = k_host[recur_step]
+                dk_float = dk_host[recur_step]
                 half_dk = 0.5 * dk_float
 
                 coarse_kwargs = base_consistency_kwargs.copy()

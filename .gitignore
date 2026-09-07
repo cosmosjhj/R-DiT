@@ -5,7 +5,11 @@ data/
 classify_image_graph_def.pb
 /pretrained_models/
 /eval_tmp/__pycache__/
-/scripts/
+/scripts/*
+!/scripts/run_memory_experiments.py
+!/scripts/run_memory_detached.py
+!/scripts/run_dit_depth_comparison.py
+!/scripts/probe_training_memory.py
 /.cache/
 *.pyc
 *.npz

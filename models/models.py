@@ -880,7 +880,8 @@ class LightningDiTBlock(nn.Module):
         recur_block_mode="full",
         mlp_c=None,
     ):
-        if mlp_c is None and recur_block_mode == "full" and (ffn_inner_conditions is None or len(ffn_inner_conditions) == 0) and (
+        # Identical attention/MLP conditions use the same compiled operations.
+        if (mlp_c is None or mlp_c is c) and recur_block_mode == "full" and (ffn_inner_conditions is None or len(ffn_inner_conditions) == 0) and (
             attn_window_size is None or attn_window_size <= 0
         ):
             return self._forward_global(x, c, feat_rope=feat_rope)
@@ -991,6 +992,7 @@ class DiT(nn.Module):
         recur_memory_scale_learned=True,
         recur_softmax_memory_mode="none",
         recur_softmax_memory_max_blocks=0,
+        token_memory_mode="none",
         do_analysis=False,
     ):
         super().__init__()
@@ -1185,6 +1187,21 @@ class DiT(nn.Module):
         self._recur_softmax_memory_cache = None
         
         self.initialize_weights()
+
+        self.token_memory_mode = str(token_memory_mode).lower()
+        if self.token_memory_mode not in {"none", "reset", "persistent", "persistent_detached"}:
+            raise ValueError(f"Unknown token_memory_mode: {token_memory_mode}")
+        self.token_memory = None
+        if self.token_memory_mode != "none":
+            if (not hidden_state_recursion or num_memory_tokens or num_width_slots != 1
+                    or channel_state_slots != 1 or self._recur_any_memory_enabled()):
+                raise ValueError("Token memory requires plain single-stream hidden recursion")
+            from models.token_memory import GatedTokenMemory
+            # Preserve the baseline initialization and subsequent RNG sequence.
+            with torch.random.fork_rng(devices=[]):
+                self.token_memory = GatedTokenMemory(
+                    hidden_size, num_heads, self.x_embedder.num_patches,
+                )
 
         self.do_analysis = do_analysis
         self._last_layer_drift_stats = None
@@ -1535,6 +1552,16 @@ class DiT(nn.Module):
         y: (N,) tensor of class labels
         """
 
+        memory_state = None
+        if self.token_memory is not None and hidden_state is not None:
+            if hidden_state.shape[1] != 2 * self.x_embedder.num_patches:
+                raise ValueError("Expected concatenated image and memory token states")
+            hidden_state, memory_state = hidden_state.chunk(2, dim=1)
+            if self.token_memory_mode == "reset":
+                memory_state = None
+            elif self.token_memory_mode == "persistent_detached":
+                memory_state = memory_state.detach()
+
         # given input only for the first recursion step
 
         n = len(self.blocks)
@@ -1788,7 +1815,11 @@ class DiT(nn.Module):
             #     dk_for_update = float(dk)
             # x = h + (dk_for_update * alpha) * delta
 
-        raw_hidden = x
+        if self.token_memory is not None:
+            x, memory_state = self.token_memory(x, c, memory_state)
+            raw_hidden = torch.cat([x, memory_state], dim=1)
+        else:
+            raw_hidden = x
         
         if last_recur:
             for layer_index, block in enumerate(self.blocks[e:], start=e):
@@ -1913,6 +1944,9 @@ def get_1d_sincos_pos_embed_from_grid(embed_dim, pos):
 def DiT_XL_2(**kwargs):
     return DiT(depth=28, hidden_size=1152, patch_size=2, num_heads=16, **kwargs)
 
+def DiT_R7_2(**kwargs):
+    return DiT(depth=7, hidden_size=1152, patch_size=2, num_heads=16, **kwargs)
+
 def DiT_XL_4(**kwargs):
     return DiT(depth=28, hidden_size=1152, patch_size=4, num_heads=16, **kwargs)
 
@@ -1974,6 +2008,7 @@ def DiT_SSS_1792_2(**kwargs):
     return DiT(depth=3, hidden_size=1792, patch_size=2, num_heads=28, **kwargs)
 
 DiT_models = {
+    'DiT-R7/2': DiT_R7_2,
     'DiT-XL/2': DiT_XL_2,  'DiT-XL/4': DiT_XL_4,  'DiT-XL/8': DiT_XL_8,
     'DiT-L/2':  DiT_L_2,   'DiT-L/4':  DiT_L_4,   'DiT-L/8':  DiT_L_8,
     'DiT-B/2':  DiT_B_2,   'DiT-B/4':  DiT_B_4,   'DiT-B/8':  DiT_B_8,

@@ -30,6 +30,7 @@ from matplotlib.colors import LogNorm
 
 
 CHECKPOINT_ARCH_FIELDS = (
+    "token_memory_mode",
     "model",
     "data_name",
     "image_size",
@@ -93,6 +94,11 @@ def _extract_state_dict_and_args(ckpt_path):
 
 
 def _load_state_dict_with_diagnostics(model, state_dict, runtime_args, checkpoint_args, ckpt_path):
+    saved_memory = _get_checkpoint_arg(checkpoint_args, "token_memory_mode") or "none"
+    if runtime_args.token_memory_mode != saved_memory:
+        raise RuntimeError(
+            f"Memory mode mismatch: sampling={runtime_args.token_memory_mode}, checkpoint={saved_memory}"
+        )
     incompatible = model.load_state_dict(state_dict, strict=False)
     if not incompatible.missing_keys and not incompatible.unexpected_keys:
         return
@@ -342,6 +348,7 @@ def main(args):
             recur_memory_scale_learned=args.recur_memory_scale_learned,
             recur_softmax_memory_mode=args.recur_softmax_memory_mode,
             recur_softmax_memory_max_blocks=args.recur_softmax_memory_max_blocks,
+            token_memory_mode=args.token_memory_mode,
             num_memory_tokens=args.num_memory_tokens,
             num_width_slots=args.num_width_slots,
             ffn_channel_slots=args.ffn_channel_slots,
@@ -384,6 +391,7 @@ def main(args):
             recur_memory_scale_learned=args.recur_memory_scale_learned,
             recur_softmax_memory_mode=args.recur_softmax_memory_mode,
             recur_softmax_memory_max_blocks=args.recur_softmax_memory_max_blocks,
+            token_memory_mode=args.token_memory_mode,
             num_memory_tokens=args.num_memory_tokens,
             num_width_slots=args.num_width_slots,
             ffn_channel_slots=args.ffn_channel_slots,
@@ -592,6 +600,7 @@ def main(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", type=str, choices=list(DiT_models.keys()), default="DiT-XL/2")
+    parser.add_argument("--token-memory-mode", choices=["none", "reset", "persistent", "persistent_detached"], default="none")
     parser.add_argument("--vae",  type=str, choices=["ema", "mse"], default="ema")
     parser.add_argument("--sample-dir", type=str, default="samples")
     parser.add_argument("--per-proc-batch-size", type=int, default=32)

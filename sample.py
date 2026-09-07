@@ -20,6 +20,7 @@ import argparse
 
 
 CHECKPOINT_ARCH_FIELDS = (
+    "token_memory_mode",
     "model",
     "image_size",
     "num_classes",
@@ -71,6 +72,9 @@ def _extract_state_dict_and_args(ckpt_path):
 
 
 def _load_state_dict_with_diagnostics(model, state_dict, runtime_args, checkpoint_args, ckpt_path):
+    saved_memory = _get_checkpoint_arg(checkpoint_args, "token_memory_mode") or "none"
+    if runtime_args.token_memory_mode != saved_memory:
+        raise RuntimeError("Sampling memory mode differs from the checkpoint")
     incompatible = model.load_state_dict(state_dict, strict=False)
     if not incompatible.missing_keys and not incompatible.unexpected_keys:
         return
@@ -169,6 +173,7 @@ def main(args):
         recur_memory_scale_init=args.recur_memory_scale_init,
         recur_memory_scale_learned=args.recur_memory_scale_learned,
         num_memory_tokens=args.num_memory_tokens,
+        token_memory_mode=args.token_memory_mode,
         num_width_slots=args.num_width_slots,
         ffn_channel_slots=args.ffn_channel_slots,
         attn_width_mult=args.attn_width_mult,
@@ -221,6 +226,7 @@ def main(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", type=str, choices=list(DiT_models.keys()), default="DiT-XL/2")
+    parser.add_argument("--token-memory-mode", choices=["none", "reset", "persistent", "persistent_detached"], default="none")
     parser.add_argument("--vae", type=str, choices=["ema", "mse"], default="mse")
     parser.add_argument("--image-size", type=int, choices=[256, 512], default=256)
     parser.add_argument("--num-classes", type=int, default=1000)

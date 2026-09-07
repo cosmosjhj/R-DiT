@@ -423,6 +423,7 @@ def main(args):
             recur_memory_scale_learned=args.recur_memory_scale_learned,
             recur_softmax_memory_mode=args.recur_softmax_memory_mode,
             recur_softmax_memory_max_blocks=args.recur_softmax_memory_max_blocks,
+            token_memory_mode=args.token_memory_mode,
             num_memory_tokens=args.num_memory_tokens,
             num_width_slots=args.num_width_slots,
             ffn_channel_slots=args.ffn_channel_slots,
@@ -463,6 +464,7 @@ def main(args):
             recur_memory_scale_learned=args.recur_memory_scale_learned,
             recur_softmax_memory_mode=args.recur_softmax_memory_mode,
             recur_softmax_memory_max_blocks=args.recur_softmax_memory_max_blocks,
+            token_memory_mode=args.token_memory_mode,
             num_memory_tokens=args.num_memory_tokens,
             num_width_slots=args.num_width_slots,
             ffn_channel_slots=args.ffn_channel_slots,
@@ -748,6 +750,7 @@ if __name__ == "__main__":
     parser.add_argument("--wandb-name", type=str, default=None)
     parser.add_argument("--results-dir", type=str, default="results")
     parser.add_argument("--model", type=str, choices=list(DiT_models.keys()), default="DiT-XL/2")
+    parser.add_argument("--token-memory-mode", choices=["none", "reset", "persistent", "persistent_detached"], default="none")
     parser.add_argument("--mlp-ratio", type=float, default=4.0, help="Expansion ratio for transformer MLP hidden dimensions.")
     parser.add_argument("--image-size", type=int, choices=[32, 64, 256, 512], default=32)
     parser.add_argument("--num-classes", type=int, default=1000)
