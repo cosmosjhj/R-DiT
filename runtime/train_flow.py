@@ -1,0 +1,216 @@
+"""Eight-GPU rDiT adaptation of the pinned official LightningDiT training recipe."""
+import argparse
+import contextlib
+import hashlib
+import json
+import os
+import random
+import time
+from copy import deepcopy
+from datetime import timedelta
+from pathlib import Path
+import numpy as np
+import torch
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.utils.data import DataLoader, DistributedSampler
+from flow_model import RecursiveFlow, LightningFlow
+from latent_data import Latents
+from transport import create_transport
+
+
+def seed(value):
+    random.seed(value)
+    np.random.seed(value)
+    torch.manual_seed(value)
+    torch.cuda.manual_seed_all(value)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--data', required=True)
+    parser.add_argument('--stats', required=True)
+    parser.add_argument('--output', required=True)
+    parser.add_argument('--max-steps', type=int, default=80000)
+    parser.add_argument('--stop-after', type=int, default=0, help='Bounded throughput test; budget stays 80K')
+    parser.add_argument('--global-batch', type=int, default=1024)
+    parser.add_argument('--micro-batch', type=int, default=128)
+    parser.add_argument('--workers', type=int, default=8)
+    parser.add_argument('--log-every', type=int, default=20)
+    parser.add_argument('--ckpt-every', type=int, default=20000)
+    parser.add_argument('--resume')
+    parser.add_argument('--model-type', choices=['rdit-7l-r4', 'lightningdit-xl'], default='rdit-7l-r4')
+    parser.add_argument('--qk-norm', action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument('--activation-checkpoint', action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument('--checkpoint-blocks', type=int, default=28)
+    parser.add_argument('--gradient-as-bucket-view', action=argparse.BooleanOptionalAction, default=False)
+    args = parser.parse_args()
+    rank, world, local = int(os.environ['RANK']), int(os.environ['WORLD_SIZE']), int(os.environ['LOCAL_RANK'])
+    if args.global_batch % (world * args.micro_batch):
+        raise ValueError('Global batch must be divisible by GPUs times microbatch')
+    accumulation = args.global_batch // (world * args.micro_batch)
+    if accumulation < 1 or min(args.max_steps, args.log_every, args.ckpt_every) < 1:
+        raise ValueError('Batch and step settings must be positive')
+    torch.cuda.set_device(local)
+    dist.init_process_group('nccl', timeout=timedelta(minutes=30))
+    device = torch.device('cuda', local)
+    seed(0)
+    if args.model_type == 'rdit-7l-r4':
+        if args.activation_checkpoint:
+            raise ValueError('Activation checkpointing is currently provided for XL only')
+        model = RecursiveFlow(qknorm=args.qk_norm).to(device)
+    else:
+        model = LightningFlow(qknorm=args.qk_norm, activation_checkpoint=args.activation_checkpoint,
+                              checkpoint_blocks=args.checkpoint_blocks).to(device)
+    ema = deepcopy(model).requires_grad_(False).eval()
+    opt = torch.optim.AdamW(model.parameters(), lr=2e-4, betas=(0.9, 0.95), weight_decay=0)
+    start_step, epoch, batch_offset = 0, 0, 0
+    checkpoint = None
+    if args.resume:
+        checkpoint = torch.load(args.resume, map_location='cpu', weights_only=False)
+        if checkpoint['config'].get('qknorm') != args.qk_norm:
+            raise ValueError('QK normalization must match the checkpoint; use a new run after changing it')
+        if checkpoint['config'].get('model_type', 'rdit-7l-r4') != args.model_type:
+            raise ValueError('Model architecture differs from the checkpoint')
+        if checkpoint['config']['micro_batch'] != args.micro_batch:
+            raise ValueError('Resume requires the original microbatch to preserve the sampler position')
+        if checkpoint['config']['global_batch'] != args.global_batch or checkpoint['config']['world_size'] != world:
+            raise ValueError('Resume requires the original global batch and GPU count')
+        model.load_state_dict(checkpoint['model'])
+        ema.load_state_dict(checkpoint['ema'])
+        opt.load_state_dict(checkpoint['opt'])
+        start_step, epoch, batch_offset = checkpoint['step'], checkpoint['epoch'], checkpoint['batch_offset']
+    # Existing Blackwell workaround: avoid coalesced initial broadcasts, and verify
+    # every rank has identical parameters before constructing DDP.
+    digest = hashlib.sha256()
+    for value in model.state_dict().values():
+        digest.update(value.detach().cpu().contiguous().numpy().tobytes())
+    hashes = [None] * world
+    dist.all_gather_object(hashes, digest.hexdigest())
+    if len(set(hashes)) != 1:
+        raise RuntimeError('Model initialization differs between ranks')
+    ddp = DDP(model, device_ids=[local], broadcast_buffers=False, init_sync=False,
+              gradient_as_bucket_view=args.gradient_as_bucket_view)
+    transport = create_transport('Linear', 'velocity', None, None, None,
+                                 use_cosine_loss=True, use_lognorm=True)
+    dataset = Latents(args.data, args.stats)
+    sampler = DistributedSampler(dataset, num_replicas=world, rank=rank, seed=0, drop_last=True)
+    loader = DataLoader(dataset, batch_size=args.micro_batch, sampler=sampler,
+                        num_workers=args.workers, pin_memory=True, drop_last=True,
+                        persistent_workers=args.workers > 0,
+                        generator=torch.Generator().manual_seed(rank))
+    sampler.set_epoch(epoch)
+    iterator = iter(loader)
+    for _ in range(batch_offset):
+        next(iterator)
+    seed(rank)
+    if checkpoint:
+        state = checkpoint['rng'][rank]
+        torch.set_rng_state(state['torch'])
+        torch.cuda.set_rng_state(state['cuda'])
+        np.random.set_state(state['numpy'])
+        random.setstate(state['python'])
+        del checkpoint
+    output = Path(args.output)
+    config = dict(vars(args), world_size=world, accumulation=accumulation,
+                  model=('rDiT depth7 width1152 heads16 patch1 R4 discrete_all' if args.model_type == 'rdit-7l-r4'
+                         else 'LightningDiT-XL/1 depth28 width1152 heads16'),
+                  recursion_steps=4 if args.model_type == 'rdit-7l-r4' else 1, kv_memory='none',
+                  outer_rollout=False, objective='official Linear velocity MSE + cosine',
+                  timestep_distribution='sigmoid(N(0,1))', precision='bf16',
+                  lr=2e-4, betas=[0.9, 0.95], weight_decay=0, grad_clip=None, ema_decay=0.9999,
+                  latent_shape=[32, 16, 16], latent_multiplier=1.0, latent_norm=True,
+                  rope=True, rmsnorm=True, swiglu=True, qknorm=args.qk_norm, class_dropout=0.1,
+                  num_parameters=sum(p.numel() for p in model.parameters()),
+                  initialization_sha256=hashes[0], dataset_samples=len(dataset))
+    if rank == 0:
+        output.mkdir(parents=True, exist_ok=True)
+        if (output / 'config.json').exists() and not args.resume:
+            raise FileExistsError(f'Refusing to overwrite experiment {output}')
+        (output / 'config.json').write_text(json.dumps(config, indent=2) + '\n')
+        print(json.dumps(config), flush=True)
+    dist.barrier()
+    model.train()
+    ema_params = list(ema.parameters())
+    model_params = list(model.parameters())
+    running = torch.zeros(2, device=device)
+    torch.cuda.synchronize()
+    started = time.perf_counter()
+    window_steps = 0
+    stop_step = min(args.max_steps, start_step + args.stop_after) if args.stop_after else args.max_steps
+    for step in range(start_step + 1, stop_step + 1):
+        opt.zero_grad(set_to_none=True)
+        for micro in range(accumulation):
+            try:
+                x, y = next(iterator)
+            except StopIteration:
+                epoch += 1
+                batch_offset = 0
+                sampler.set_epoch(epoch)
+                iterator = iter(loader)
+                x, y = next(iterator)
+            batch_offset += 1
+            x = x.to(device, non_blocking=True)
+            y = y.to(device, non_blocking=True)
+            sync = contextlib.nullcontext() if micro == accumulation - 1 else ddp.no_sync()
+            with sync:
+                with torch.autocast('cuda', dtype=torch.bfloat16):
+                    losses = transport.training_losses(ddp, x, dict(y=y))
+                    mse, cosine = losses['loss'].mean(), losses['cos_loss'].mean()
+                    loss = (mse + cosine) / accumulation
+                loss.backward()
+            running += torch.stack((mse.detach(), cosine.detach())) / accumulation
+        opt.step()
+        with torch.no_grad():
+            torch._foreach_mul_(ema_params, 0.9999)
+            torch._foreach_add_(ema_params, model_params, alpha=0.0001)
+        window_steps += 1
+        if step % args.log_every == 0 or step == stop_step:
+            torch.cuda.synchronize()
+            elapsed = torch.tensor(time.perf_counter() - started, device=device, dtype=torch.float64)
+            dist.all_reduce(elapsed, op=dist.ReduceOp.MAX)
+            dist.all_reduce(running)
+            values = (running / (window_steps * world)).tolist()
+            if not np.isfinite(values).all():
+                raise FloatingPointError(f'Nonfinite training loss at step {step}: {values}')
+            rate = window_steps / elapsed.item()
+            memory = torch.tensor([torch.cuda.max_memory_allocated(), torch.cuda.max_memory_reserved()], device=device, dtype=torch.float64)
+            all_memory = [torch.empty_like(memory) for _ in range(world)]
+            dist.all_gather(all_memory, memory)
+            if rank == 0:
+                row = dict(step=step, window_steps=window_steps, elapsed_sec=elapsed.item(),
+                           updates_per_sec=rate, images_per_sec=rate * args.global_batch,
+                           mse=values[0], cosine=values[1], eta_80k_hours=80000 / rate / 3600,
+                           peak_allocated_gib=torch.cuda.max_memory_allocated() / 2**30,
+                           peak_reserved_gib=torch.cuda.max_memory_reserved() / 2**30,
+                           memory_by_rank_gib=[(m / 2**30).tolist() for m in all_memory],
+                           timestamp_unix=time.time())
+                print(json.dumps(row), flush=True)
+                with (output / 'throughput.jsonl').open('a') as handle:
+                    handle.write(json.dumps(row) + '\n')
+            running.zero_()
+            window_steps = 0
+            torch.cuda.synchronize()
+            started = time.perf_counter()
+        if step % args.ckpt_every == 0 or (step == args.max_steps and not args.stop_after):
+            rng = dict(torch=torch.get_rng_state(), cuda=torch.cuda.get_rng_state(),
+                       numpy=np.random.get_state(), python=random.getstate())
+            states = [None] * world
+            dist.all_gather_object(states, rng)
+            if rank == 0:
+                folder = output / 'checkpoints'
+                folder.mkdir(exist_ok=True)
+                path = folder / f'{step:07d}.pt'
+                torch.save(dict(model=model.state_dict(), ema=ema.state_dict(), opt=opt.state_dict(),
+                                config=config, step=step, epoch=epoch, batch_offset=batch_offset,
+                                rng=states, latent_stats=dataset.stats), str(path) + '.tmp')
+                Path(str(path) + '.tmp').replace(path)
+                print(f'Saved checkpoint {path}', flush=True)
+            dist.barrier()
+    if rank == 0:
+        print(f'Completed {stop_step - start_step} updates; configured budget {args.max_steps}', flush=True)
+    dist.destroy_process_group()
+
+
+if __name__ == '__main__':
+    main()
