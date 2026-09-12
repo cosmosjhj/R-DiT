@@ -133,7 +133,7 @@ class Transport:
         samples = samples[:target_size]
         return th.tensor(samples)
 
-    def sample(self, x1, sp_timesteps=None, shifted_mu=0):
+    def sample(self, x1, sp_timesteps=None, shifted_mu=0, timestep_sampler=None):
         """Sampling x0 & t based on shape of x1 (if needed)
           Args:
             x1 - data point; [batch, *dim]
@@ -141,7 +141,12 @@ class Transport:
         
         x0 = th.randn_like(x1)
         t0, t1 = self.check_interval(self.train_eps, self.sample_eps)
-        if not self.use_lognorm:
+        if timestep_sampler is not None:
+            if (not self.use_lognorm or self.shift_lg or self.partitial_train is not None
+                    or sp_timesteps is not None or shifted_mu != 0 or (t0, t1) != (0, 1)):
+                raise ValueError('Phase batching requires the pinned full-interval logit-normal recipe')
+            t = timestep_sampler(x1.shape[0])
+        elif not self.use_lognorm:
             if self.partitial_train is not None and th.rand(1) < self.partial_ratio:
                 t = th.rand((x1.shape[0],)) * (self.partitial_train[1] - self.partitial_train[0]) + self.partitial_train[0]
             else:
@@ -173,6 +178,7 @@ class Transport:
         model_kwargs=None,
         sp_timesteps=None,
         shifted_mu=0,
+        timestep_sampler=None,
     ):
         """Loss for training the score model
         Args:
@@ -183,7 +189,7 @@ class Transport:
         if model_kwargs == None:
             model_kwargs = {}
         
-        t, x0, x1 = self.sample(x1, sp_timesteps, shifted_mu)
+        t, x0, x1 = self.sample(x1, sp_timesteps, shifted_mu, timestep_sampler)
         t, xt, ut = self.path_sampler.plan(t, x0, x1)
         model_output = model(xt, t, **model_kwargs)
         B, *_, C = xt.shape

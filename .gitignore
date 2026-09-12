@@ -62,3 +62,6 @@ gpu_status.csv
 *gpu_samples.json
 logs/
 checkpoints/
+/experiments/vavae_dynamic_r4/results/
+/experiments/vavae_schedule_*/results/
+/experiments/vavae_schedule_queue/state/
