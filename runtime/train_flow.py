@@ -1,4 +1,4 @@
-"""Depth-homogeneous batches with the pinned VA-VAE training recipe."""
+"""Depth-homogeneous microbatches with independently sampled regions per accumulation."""
 import argparse
 import contextlib
 import hashlib
@@ -44,7 +44,10 @@ def main():
     parser.add_argument('--save-final', action='store_true', help='Also checkpoint the end of a bounded test')
     parser.add_argument('--model-type', choices=['rdit-7l-dynamic'], default='rdit-7l-dynamic')
     parser.add_argument('--recursion-phase-depths', default='2,4,4,6',
-                        help='Equal-logit-normal-probability phases, noise -> data')
+                        help='Sampler-compute-calibrated regions, noise -> data')
+    parser.add_argument('--recursion-sampling-points', type=int, default=250)
+    parser.add_argument('--preflight-all-phases', action='store_true',
+                        help='Coverage-only probe; never use these weights for full training')
     parser.add_argument('--max-recursion-steps', type=int, default=0,
                         help='Embedding capacity; zero infers it from the schedule (at least four)')
     parser.add_argument('--qk-norm', action=argparse.BooleanOptionalAction, default=True)
@@ -52,10 +55,14 @@ def main():
     parser.add_argument('--checkpoint-blocks', type=int, default=28)
     parser.add_argument('--gradient-as-bucket-view', action=argparse.BooleanOptionalAction, default=False)
     args = parser.parse_args()
-    schedule = RecursionSchedule.parse(args.recursion_phase_depths)
+    schedule = RecursionSchedule.parse(args.recursion_phase_depths, args.recursion_sampling_points)
+    if args.preflight_all_phases and not args.stop_after:
+        raise ValueError('Forced phase cycling is restricted to bounded preflight runs')
     capacity = args.max_recursion_steps or max(4, max(schedule.depths))
     if capacity < max(4, max(schedule.depths)):
         raise ValueError('Recursion capacity must cover the schedule and preserve the R4 architecture')
+    if 1 in schedule.depths:
+        raise ValueError('This control requires depths >= 2; K=1 mixed accumulation needs separate DDP validation')
     if args.activation_checkpoint:
         raise ValueError('This experiment preserves the non-checkpointed rDiT recipe')
     rank, world, local = int(os.environ['RANK']), int(os.environ['WORLD_SIZE']), int(os.environ['LOCAL_RANK'])
@@ -81,8 +88,12 @@ def main():
             raise ValueError('Model architecture differs from the checkpoint')
         if checkpoint['config'].get('recursion_schedule') != schedule.as_dict():
             raise ValueError('Resume requires the original recursion schedule')
+        if checkpoint['config'].get('phase_sampling_unit') != 'accumulation_microbatch':
+            raise ValueError('Resume requires microbatch-level phase sampling')
         if checkpoint['config'].get('recursion_capacity') != capacity:
             raise ValueError('Resume requires the original recursion embedding capacity')
+        if checkpoint['config'].get('preflight_all_phases') != args.preflight_all_phases:
+            raise ValueError('Cannot resume a coverage preflight as production training')
         if checkpoint['config']['micro_batch'] != args.micro_batch:
             raise ValueError('Resume requires the original microbatch to preserve the sampler position')
         if checkpoint['config']['global_batch'] != args.global_batch or checkpoint['config']['world_size'] != world:
@@ -127,7 +138,8 @@ def main():
     config = dict(vars(args), world_size=world, accumulation=accumulation,
                   model='rDiT depth7 width1152 heads16 patch1 scheduled discrete_all',
                   recursion_schedule=schedule.as_dict(), recursion_capacity=capacity,
-                  phase_stratified_batches=True, kv_memory='none',
+                  phase_stratified_batches=True, phase_sampling_unit='accumulation_microbatch',
+                  kv_memory='none',
                   outer_rollout=False, objective='official Linear velocity MSE + cosine',
                   timestep_distribution='sigmoid(N(0,1))', precision='bf16',
                   lr=2e-4, betas=[0.9, 0.95], weight_decay=0, grad_clip=None, ema_decay=0.9999,
@@ -150,14 +162,21 @@ def main():
     started = time.perf_counter()
     window_steps = 0
     phase_timings = []
+    update_timings = []
+    mixed_phase_updates = 0
     stop_step = min(args.max_steps, start_step + args.stop_after) if args.stop_after else args.max_steps
     for step in range(start_step + 1, stop_step + 1):
-        phase = schedule.phase_for_step(step)
-        depth = schedule.depths[phase]
+        phases = []
         time_start, time_end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
         time_start.record()
         opt.zero_grad(set_to_none=True)
         for micro in range(accumulation):
+            phase = (((step - 1) * accumulation + micro) % 4 if args.preflight_all_phases
+                     else schedule.phase_for_microbatch(step, micro, accumulation))
+            depth = schedule.depths[phase]
+            phases.append(phase)
+            micro_start, micro_end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            micro_start.record()
             try:
                 x, y = next(iterator)
             except StopIteration:
@@ -179,12 +198,15 @@ def main():
                     loss = (mse + cosine) / accumulation
                 loss.backward()
             running += torch.stack((mse.detach(), cosine.detach())) / accumulation
+            micro_end.record()
+            phase_timings.append((phase, depth, micro_start, micro_end))
         opt.step()
         with torch.no_grad():
             torch._foreach_mul_(ema_params, 0.9999)
             torch._foreach_add_(ema_params, model_params, alpha=0.0001)
         time_end.record()
-        phase_timings.append((depth, time_start, time_end))
+        update_timings.append((time_start, time_end))
+        mixed_phase_updates += len(set(phases)) > 1
         window_steps += 1
         if step % args.log_every == 0 or step == stop_step:
             torch.cuda.synchronize()
@@ -198,15 +220,21 @@ def main():
             memory = torch.tensor([torch.cuda.max_memory_allocated(), torch.cuda.max_memory_reserved()], device=device, dtype=torch.float64)
             all_memory = [torch.empty_like(memory) for _ in range(world)]
             dist.all_gather(all_memory, memory)
-            phase_seconds = torch.tensor([a.elapsed_time(b) / 1000 for _, a, b in phase_timings],
+            phase_seconds = torch.tensor([a.elapsed_time(b) / 1000 for _, _, a, b in phase_timings],
                                          device=device, dtype=torch.float64)
             dist.all_reduce(phase_seconds, op=dist.ReduceOp.MAX)
             phase_seconds = phase_seconds.tolist()
+            update_seconds = torch.tensor([a.elapsed_time(b) / 1000 for a, b in update_timings],
+                                          device=device, dtype=torch.float64)
+            dist.all_reduce(update_seconds, op=dist.ReduceOp.MAX)
+            update_seconds = update_seconds.tolist()
             if rank == 0:
                 by_depth = {}
-                for (k, _, _), seconds in zip(phase_timings, phase_seconds):
-                    entry = by_depth.setdefault(str(k), dict(updates=0, elapsed_sec=0.0))
-                    entry['updates'] += 1
+                phase_counts = [0] * 4
+                for (p, k, _, _), seconds in zip(phase_timings, phase_seconds):
+                    phase_counts[p] += 1
+                    entry = by_depth.setdefault(str(k), dict(microbatches=0, elapsed_sec=0.0))
+                    entry['microbatches'] += 1
                     entry['elapsed_sec'] += seconds
                 row = dict(step=step, window_steps=window_steps, elapsed_sec=elapsed.item(),
                            updates_per_sec=rate, images_per_sec=rate * args.global_batch,
@@ -214,8 +242,13 @@ def main():
                            peak_allocated_gib=torch.cuda.max_memory_allocated() / 2**30,
                            peak_reserved_gib=torch.cuda.max_memory_reserved() / 2**30,
                            memory_by_rank_gib=[(m / 2**30).tolist() for m in all_memory],
-                           phase=phase, recursion_depth=depth,
-                           average_recursion_depth=sum(k for k, _, _ in phase_timings) / window_steps,
+                           phases_last_update=phases,
+                           depths_last_update=[schedule.depths[p] for p in phases],
+                           phase_counts=phase_counts, mixed_phase_updates=mixed_phase_updates,
+                           phase_sampling_unit='accumulation_microbatch',
+                           average_recursion_depth=sum(k for _, k, _, _ in phase_timings) / len(phase_timings),
+                           update_cuda_seconds=sum(update_seconds),
+                           optimizer_overhead_sec=max(0., sum(update_seconds) - sum(phase_seconds)),
                            timings_by_depth=by_depth,
                            timestamp_unix=time.time())
                 print(json.dumps(row), flush=True)
@@ -224,6 +257,8 @@ def main():
             running.zero_()
             window_steps = 0
             phase_timings.clear()
+            update_timings.clear()
+            mixed_phase_updates = 0
             torch.cuda.synchronize()
             started = time.perf_counter()
         if (step % args.ckpt_every == 0 or (step == args.max_steps and not args.stop_after)
