@@ -70,3 +70,11 @@ checkpoints/
 /experiments/vavae_microphase_2446/results/
 /experiments/vavae_microphase_*/results/
 /experiments/vavae_microphase_queue/state/
+
+# IID recursion: publish source, not machine-local runs or generated manifests.
+/experiments/vavae_iid_linear_2to6*/results/
+/experiments/vavae_iid_linear_2to6*/*plan.json
+/experiments/vavae_iid_linear_2to6*/*provenance.json
+/experiments/vavae_iid_linear_2to6*/preflight-summary.json
+/experiments/vavae_iid_linear_2to6*/results-summary.json
+/experiments/vavae_iid_linear_2to6*/comparison-results.json

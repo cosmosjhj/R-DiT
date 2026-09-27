@@ -27,7 +27,14 @@ class RecursiveFlow(nn.Module):
                 torch.cat((old, extra)), freeze=False)
             self.backbone.max_recursion_steps = self.max_recursion_steps
 
-    def forward(self, x, t, y, recursion_steps):
+    def forward(self, x, t, y, recursion_steps=None, recursion_plan=None, force_drop_ids=None):
+        if (recursion_steps is None) == (recursion_plan is None):
+            raise ValueError('Supply exactly one fixed depth or per-sample recursion plan')
+        # One class decision per original example, reused throughout its trajectory.
+        if force_drop_ids is None and self.training and self.backbone.y_embedder.dropout_prob > 0:
+            force_drop_ids = torch.rand(y.shape[0], device=y.device) < self.backbone.y_embedder.dropout_prob
+        if recursion_plan is not None:
+            return self.forward_active(x, t, y, recursion_plan, force_drop_ids)
         if type(recursion_steps) is not int or not 1 <= recursion_steps <= self.max_recursion_steps:
             raise ValueError('recursion_steps must be a Python int within the configured maximum')
         hidden = None
@@ -35,9 +42,31 @@ class RecursiveFlow(nn.Module):
             output, hidden = self.backbone(
                 x if k == 0 else None, t, y,
                 recur_step_index=k,
-                hidden_state=hidden, last_recur=k == recursion_steps - 1)
+                hidden_state=hidden, last_recur=k == recursion_steps - 1,
+                force_drop_ids=force_drop_ids)
         # Match Accelerate's conversion of autocast model outputs to float32.
         return output.float()
+
+    def forward_active(self, x, t, y, plan, drop_ids):
+        if plan.active_counts[0] != len(x) or len(plan.active_counts) > self.max_recursion_steps:
+            raise ValueError('Routing plan does not match the input or model capacity')
+        order = plan.order.to(x.device)
+        inverse = plan.inverse.to(x.device)
+        x, t, y = x[order], t[order], y[order]
+        drops = None if drop_ids is None else drop_ids[order]
+        hidden, finished = None, []
+        for k, active in enumerate(plan.active_counts):
+            remaining = plan.active_counts[k + 1] if k + 1 < len(plan.active_counts) else 0
+            output, hidden = self.backbone(
+                x if k == 0 else None, t[:active], y[:active], recur_step_index=k,
+                hidden_state=hidden, last_recur=remaining < active,
+                final_sample_start=remaining if remaining < active else None,
+                force_drop_ids=None if drops is None else drops[:active])
+            if remaining < active:
+                finished.append(output)
+            # Do not detach: earlier passes receive gradients from all subsequent passes.
+            hidden = hidden[:remaining]
+        return torch.cat(finished[::-1], dim=0)[inverse].float()
 
 
 class LightningFlow(nn.Module):

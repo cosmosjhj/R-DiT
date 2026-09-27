@@ -1723,6 +1723,7 @@ class DiT(nn.Module):
         track_recur_alpha=False,
         track_layer_drift=False,
         force_drop_ids=None,
+        final_sample_start=None,
     ):
         """
         Forward pass of DiT.
@@ -2003,6 +2004,8 @@ class DiT(nn.Module):
             if self.num_memory_tokens > 0:
                 x = x[:, self.num_memory_tokens:]
             x = self._merge_width_slots(x)
+            if final_sample_start is not None:
+                x, c = x[final_sample_start:], c[final_sample_start:]
             x = self.final_layer(x, c)
             x = self.unpatchify(x)
         else:
