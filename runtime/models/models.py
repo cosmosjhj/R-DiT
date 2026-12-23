@@ -2,7 +2,7 @@
 # All rights reserved.
 
 # This source code is licensed under the license found in the
-# LICENSE file in the root directory of this source tree.
+# LICENSE.txt file in the root directory of this source tree.
 # --------------------------------------------------------
 # References:
 # GLIDE: https://github.com/openai/glide-text2im
@@ -253,9 +253,7 @@ class ConditionedSwiGLURecurrentController(nn.Module):
         return x + self.out(z)
 
 
-#################################################################################
-#               Embedding Layers for Timesteps and Class Labels                 #
-#################################################################################
+# Embedding Layers for Timesteps and Class Labels
 
 
 class ContinuousTimestepEmbedder_withoutdk(nn.Module):
@@ -476,9 +474,7 @@ class LabelEmbedder(nn.Module):
         return embeddings
 
 
-#################################################################################
-#                                 Core DiT Model                                #
-#################################################################################
+# Core DiT Model
 
 
 class LightningDiTBlock(nn.Module):
@@ -516,7 +512,6 @@ class LightningDiTBlock(nn.Module):
     ):
         super().__init__()
         
-        # Initialize normalization layers
         if not use_rmsnorm:
             self.norm1 = nn.LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6)
             self.norm2 = nn.LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6)
@@ -524,7 +519,6 @@ class LightningDiTBlock(nn.Module):
             self.norm1 = RMSNorm(hidden_size)
             self.norm2 = RMSNorm(hidden_size)
             
-        # Initialize attention layer
         self.attn = Attention(
             hidden_size,
             num_heads=num_heads,
@@ -536,7 +530,6 @@ class LightningDiTBlock(nn.Module):
             **block_kwargs
         )
         
-        # Initialize MLP layer
         mlp_hidden_dim = int(hidden_size * mlp_ratio)
         self.ffn_type = normalize_ffn_type(ffn_type, use_swiglu=use_swiglu)
         self.ffn_channel_slots = max(int(ffn_channel_slots), 1)
@@ -550,7 +543,6 @@ class LightningDiTBlock(nn.Module):
             local_mixer_depth=ffn_local_mixer_depth,
         )
             
-        # Initialize AdaLN modulation
         if wo_shift:
             self.adaLN_modulation = nn.Sequential(
                 nn.SiLU(),
@@ -1241,18 +1233,6 @@ class DiT(nn.Module):
 
         self.x_embedder = PatchEmbed(input_size, patch_size, in_channels, hidden_size, bias=True)
 
-        # Ablation A: Naive Weight Sharing (no step-conditioning)
-        # self.t_embedder = OriginalTimestepEmbedder(hidden_size=hidden_size)
-
-        # Ablation B,C,D: Step-Conditioned Timestep Embedding (ACTIVE)
-        # if max_recursion_steps == 1:
-        #     self.t_embedder = OriginalTimestepEmbedder(hidden_size=hidden_size)
-        #     self.do_recursion = False
-        # else:
-        #     self.t_embedder = TimestepEmbedder(hidden_size=hidden_size, max_recursion_steps=max_recursion_steps)
-        #     self.do_recursion = True
-
-        # Ablation E: Continuous Step Embedding (ACTIVE by default).
         # Discrete modes use a t-only embedder plus a learned recursion-index embedding.
         if max_recursion_steps == 1:
             self.t_embedder = OriginalTimestepEmbedder(hidden_size=hidden_size)
@@ -1260,7 +1240,6 @@ class DiT(nn.Module):
             self.do_recursion = False
         elif self.recur_embed_mode == "current":
             self.t_embedder = ContinuousTimestepEmbedder(hidden_size=hidden_size, max_recursion_steps=max_recursion_steps)
-            # self.t_embedder = ContinuousTimestepEmbedder_withoutdk(hidden_size=hidden_size, max_recursion_steps=max_recursion_steps)
             self.recur_k_embedder = None
             self.do_recursion = True
         else:
@@ -1276,7 +1255,7 @@ class DiT(nn.Module):
 
         self.y_embedder = LabelEmbedder(num_classes, hidden_size, class_dropout_prob)
         num_patches = self.x_embedder.num_patches
-        # Will use fixed sin-cos embedding:
+        # Fixed sinusoidal position embedding.
         self.pos_embed = nn.Parameter(torch.zeros(1, num_patches, hidden_size), requires_grad=False)
         if self.num_memory_tokens > 0:
             self.memory_tokens = nn.Parameter(torch.zeros(1, self.num_memory_tokens, hidden_size))
@@ -1302,11 +1281,7 @@ class DiT(nn.Module):
             self.register_parameter("channel_state_merge_logits", None)
             self.register_parameter("channel_state_mixer_weight", None)
 
-        # self.blocks = nn.ModuleList([
-        #     DiTBlock(hidden_size, num_heads, mlp_ratio=mlp_ratio) for _ in range(depth)
-        # ])
-
-         # use rotary position encoding, borrow from EVA
+        # Rotary position embeddings follow EVA.
         if self.use_rope:
             attn_heads = self.attn_num_heads if self.attn_num_heads > 0 else num_heads
             attn_dim = int(round(hidden_size * self.attn_width_mult))
@@ -1348,27 +1323,14 @@ class DiT(nn.Module):
         self.final_layer = FinalLayer(hidden_size, patch_size, self.out_channels)
         self.hidden_state_recursion = hidden_state_recursion
         self.norm_recur = nn.LayerNorm(hidden_size, elementwise_affine=False, eps=1e-6)
-        # Ablation B
         self.recur_modulation = nn.Sequential(
             nn.SiLU(),
             nn.Linear(hidden_size, 2 * hidden_size, bias=True)
         )
-        # Added for ablation C
-        # self.recur_delta_proj = nn.Linear(hidden_size, hidden_size, bias=True)
-        # self.recur_step_gate = nn.Sequential(
-        #     nn.SiLU(),
-        #     nn.Linear(hidden_size, 1, bias=True)
-        # )
-
-        # Ablation F
         self.recur_delta_proj = ConditionedSwiGLURecurrentController(
             hidden_size,
             mlp_ratio=2.0,  
         )
-        # self.recur_step_gate = nn.Sequential(
-        #     nn.SiLU(),
-        #     nn.Linear(hidden_size, hidden_size, bias=True), 
-        # )
         self.recur_step_gate = nn.Sequential(
             nn.SiLU(),
             nn.Linear(hidden_size, 1, bias=True), 
@@ -1434,13 +1396,9 @@ class DiT(nn.Module):
         nn.init.constant_(self.final_layer.linear.weight, 0)
         nn.init.constant_(self.final_layer.linear.bias, 0)
 
-        # Ablation B
         nn.init.constant_(self.recur_modulation[-1].weight, 0)
         nn.init.constant_(self.recur_modulation[-1].bias, 0)
 
-        # Ablation C
-        # nn.init.constant_(self.recur_delta_proj.weight, 0)
-        # nn.init.constant_(self.recur_delta_proj.bias, 0)
 
         nn.init.constant_(self.recur_step_gate[-1].weight, 0)
         nn.init.constant_(self.recur_step_gate[-1].bias, -2.0)
@@ -1732,7 +1690,6 @@ class DiT(nn.Module):
         y: (N,) tensor of class labels
         """
 
-        # given input only for the first recursion step
 
         n = len(self.blocks)
         s = int(round(n * recur_start))
@@ -1749,10 +1706,6 @@ class DiT(nn.Module):
                 mem = self.memory_tokens.expand(x_tokens.shape[0], -1, -1)
                 x_tokens = torch.cat([mem, x_tokens], dim=1)
 
-        # Ablation A
-        # t_emb = self.t_embedder(t)
-
-        # Ablation B, C, D, E
         if self.do_recursion and self.recur_embed_mode == "current":
             # Current continuous mode: t, continuous k, and dk are fused in the timestep embedder.
             t_emb = self.t_embedder(t, k, dk)
@@ -1861,24 +1814,7 @@ class DiT(nn.Module):
                     layer_history.append(x.detach().cpu())
         else:
             h = hidden_state
-            # persistent recurrent state
-            ## ------- Ablation A, B : Naive Weight Sharing ---------------
-            # x = h  # Direct pass-through, no adaLN or gating
-
-            # ------- Ablation C : Step-Conditioned adaLN (ACTIVE) ---------------
-            # # 1. Normalize the persistent state
-            # h_norm = self.norm_recur(h)
-            # # 2. Generate shift and scale parameters from the step-aware conditioning vector (c)
-            # shift, scale = self.recur_modulation(c).chunk(2, dim=1)
-            # # 3. Apply the modulation (Overwrite method)
-            # x = modulate(h_norm, shift, scale)
-
-            # for block in self.blocks[s:e]:
-            #     x = block(x, c)
-            #     if self.do_analysis:
-            #         layer_history.append(x.detach().cpu())
-
-            # ------- Ablation D, E : Pure Gated Residual (ACTIVE) ---------------
+            # Each pass refines the previous hidden state at the same diffusion time.
             if self.recur_embed_mode in {"discrete_recur", "discrete_all"}:
                 recur_c = block_c_tk
                 recur_attn_c = block_c_tk
@@ -1971,21 +1907,7 @@ class DiT(nn.Module):
             delta = self.recur_delta_proj(delta, recur_c)
             if alpha is None:
                 alpha = torch.sigmoid(self.recur_step_gate(recur_c)).unsqueeze(1)  # (N,1,1)
-            # controlled residual write
-
-            # Ablation D: disretized k
             x = h + alpha * delta
-
-            # Ablation E: continuous k / EULER INTEGRATION STEP: Use dk!
-            # if torch.is_tensor(dk):
-            #     dk_for_update = dk.to(device=alpha.device, dtype=alpha.dtype)
-            #     if dk_for_update.ndim == 0:
-            #         dk_for_update = dk_for_update.view(1, 1, 1)
-            #     else:
-            #         dk_for_update = dk_for_update.reshape(-1, 1, 1)
-            # else:
-            #     dk_for_update = float(dk)
-            # x = h + (dk_for_update * alpha) * delta
 
         raw_hidden = x
         
@@ -2009,7 +1931,6 @@ class DiT(nn.Module):
             x = self.final_layer(x, c)
             x = self.unpatchify(x)
         else:
-            # Return dummy pixels or None to skip the heavy math
             x = None
         if last_recur and self._recur_memory_enabled():
             self._clear_recur_memory_cache()
@@ -2042,19 +1963,14 @@ class DiT(nn.Module):
         if model_out is None:
             return None, new_hidden
 
-        # For exact reproducibility reasons, we apply classifier-free guidance on only
-        # three channels by default. The standard approach to cfg applies it to all channels.
-        # This can be done by uncommenting the following line and commenting-out the line following that.
+        # Guide the prediction channels and leave any variance channels unchanged.
         eps, rest = model_out[:, :self.in_channels], model_out[:, self.in_channels:]
-        # eps, rest = model_out[:, :3], model_out[:, 3:]
         cond_eps, uncond_eps = torch.split(eps, len(eps) // 2, dim=0)
         half_eps = uncond_eps + cfg_scale * (cond_eps - uncond_eps)
         eps = torch.cat([half_eps, half_eps], dim=0)
         return torch.cat([eps, rest], dim=1), new_hidden
 
-#################################################################################
-#                   Sine/Cosine Positional Embedding Functions                  #
-#################################################################################
+# Sine/Cosine Positional Embedding Functions
 # https://github.com/facebookresearch/mae/blob/main/util/pos_embed.py
 
 def get_2d_sincos_pos_embed(embed_dim, grid_size, cls_token=False, extra_tokens=0):
@@ -2107,9 +2023,7 @@ def get_1d_sincos_pos_embed_from_grid(embed_dim, pos):
     return emb
 
 
-#################################################################################
-#                                   DiT Configs                                  #
-#################################################################################
+# DiT Configs
 
 def DiT_XL_2(**kwargs):
     return DiT(depth=28, hidden_size=1152, patch_size=2, num_heads=16, **kwargs)

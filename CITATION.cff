@@ -1,0 +1,8 @@
+cff-version: 1.2.0
+message: "Please cite this software when using R-DiT."
+title: "R-DiT: Recursive Diffusion Transformers"
+type: software
+repository-code: "https://github.com/cosmosjhj/R-DiT"
+authors:
+  - family-names: "cosmosjhj"
+    website: "https://github.com/cosmosjhj"

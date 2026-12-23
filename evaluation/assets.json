@@ -1,0 +1,14 @@
+{
+  "decoder.pt": {
+    "url": "https://huggingface.co/hustvl/vavae-imagenet256-f16d32-dinov2/resolve/ad411904d4a3631e2dc81f9704ede3424f4ffa10/vavae-imagenet256-f16d32-dinov2.pt",
+    "sha256": "2088e07378d26047e7bfcbae669feb5d4eab37276f23621db3eebdacc7d82b6b"
+  },
+  "reference.npz": {
+    "url": "https://openaipublic.blob.core.windows.net/diffusion/jul-2021/ref_batches/imagenet/256/VIRTUAL_imagenet256_labeled.npz",
+    "md5": "14c5913e1d24e8827c1ba61d8fc5aeb9"
+  },
+  "inception.pb": {
+    "url": "https://openaipublic.blob.core.windows.net/diffusion/jul-2021/ref_batches/classify_image_graph_def.pb",
+    "sha256": "009d6814d1bc560d4e7b236e170e9b2d5ca6f4b57bd8037f6db05776204415c6"
+  }
+}

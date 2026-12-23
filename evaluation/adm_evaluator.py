@@ -592,7 +592,7 @@ def _create_feature_graph(input_batch):
         graph_def.ParseFromString(f.read())
     pool3, spatial = tf.import_graph_def(
         graph_def,
-        input_map={f"ExpandDims:0": input_batch},
+        input_map={"ExpandDims:0": input_batch},
         return_elements=[FID_POOL_NAME, FID_SPATIAL_NAME],
         name=prefix,
     )
@@ -608,7 +608,7 @@ def _create_softmax_graph(input_batch):
         graph_def = tf.GraphDef()
         graph_def.ParseFromString(f.read())
     (matmul,) = tf.import_graph_def(
-        graph_def, return_elements=[f"softmax/logits/MatMul"], name=prefix
+        graph_def, return_elements=["softmax/logits/MatMul"], name=prefix
     )
     w = matmul.inputs[1]
     logits = tf.matmul(input_batch, w)

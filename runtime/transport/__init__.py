@@ -1,4 +1,4 @@
-from .transport import Transport, ModelType, WeightType, PathType, Sampler
+from .transport import Transport, ModelType, WeightType, PathType, Sampler as Sampler
 
 def create_transport(
     path_type='Linear',
@@ -12,18 +12,7 @@ def create_transport(
     partial_ratio=1.0,
     shift_lg=False,
 ):
-    """function for creating Transport object
-    **Note**: model prediction defaults to velocity
-    Args:
-    - path_type: type of path to use; default to linear
-    - learn_score: set model prediction to score
-    - learn_noise: set model prediction to noise
-    - velocity_weighted: weight loss by velocity weight
-    - likelihood_weighted: weight loss by likelihood weight
-    - train_eps: small epsilon for avoiding instability during training
-    - sample_eps: small epsilon for avoiding instability during sampling
-    """
-
+    """Build a diffusion or flow process. The ImageNet default predicts velocity."""
     if prediction == "noise":
         model_type = ModelType.NOISE
     elif prediction == "score":

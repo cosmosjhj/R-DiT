@@ -1,11 +1,28 @@
-import os
-import torch
-import requests
-from tqdm import tqdm
+"""Frozen VA-VAE f16d32 for ImageNet-256 extraction and decoding."""
+import hashlib
+import json
+from pathlib import Path
+
 import numpy as np
+import torch
 import torch.nn as nn
 from PIL import Image
-from torchvision import transforms
+
+DECODER = json.loads(Path(__file__).with_name("assets.json").read_text())["decoder.pt"]
+
+
+def load_vavae(path, device):
+    """Check the pinned weights before reading the full training checkpoint."""
+    with open(path, "rb") as handle:
+        if hashlib.file_digest(handle, "sha256").hexdigest() != DECODER["sha256"]:
+            raise ValueError("VA-VAE checkpoint checksum differs from pinned source")
+    vae = AutoencoderKL()
+    weights = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
+    weights = weights.get("state_dict", weights)
+    # Skip training-only foundation and loss networks.
+    vae.load_state_dict({k: weights[k] for k in vae.state_dict()}, strict=True)
+    return vae.eval().requires_grad_(False).to(device)
+
 
 def nonlinearity(x):
     # swish
@@ -300,16 +317,9 @@ class Decoder(nn.Module):
         self.in_channels = in_channels
         self.give_pre_end = give_pre_end
 
-        # compute in_ch_mult, block_in and curr_res at lowest res
-        in_ch_mult = (1,) + tuple(ch_mult)
         block_in = ch * ch_mult[self.num_resolutions - 1]
         curr_res = resolution // 2 ** (self.num_resolutions - 1)
         self.z_shape = (1, z_channels, curr_res, curr_res)
-        # print(
-        #     "Working with z of shape {} = {} dimensions.".format(
-        #         self.z_shape, np.prod(self.z_shape)
-        #     )
-        # )
 
         # z to block_in
         self.conv_in = torch.nn.Conv2d(
@@ -365,7 +375,6 @@ class Decoder(nn.Module):
         )
 
     def forward(self, z):
-        # assert z.shape[1:] == self.z_shape[1:]
         self.last_z_shape = z.shape
 
         # timestep embedding
@@ -450,53 +459,20 @@ class DiagonalGaussianDistribution(object):
 
 
 class AutoencoderKL(nn.Module):
-    def __init__(self, embed_dim, ch_mult, use_variational=True, ckpt_path=None, model_type='vavae'):
+    def __init__(self):
         super().__init__()
-        self.encoder = Encoder(ch_mult=ch_mult, z_channels=embed_dim)
-        if model_type == 'vavae':
-            self.decoder = Decoder(ch_mult=ch_mult, z_channels=embed_dim, attn_resolutions=(16,))
-        elif model_type == 'marvae':
-            self.decoder = Decoder(ch_mult=ch_mult, z_channels=embed_dim, attn_resolutions=())
-        self.use_variational = use_variational
-        mult = 2 if self.use_variational else 1
-        self.quant_conv = torch.nn.Conv2d(2 * embed_dim, mult * embed_dim, 1)
-        self.post_quant_conv = torch.nn.Conv2d(embed_dim, embed_dim, 1)
-        self.embed_dim = embed_dim
-        self.model_type = model_type
-        if ckpt_path is not None:
-            self.init_from_ckpt(ckpt_path)
-
-    def init_from_ckpt(self, path):
-        if self.model_type == 'vavae':
-            sd = torch.load(path, map_location="cpu")
-            if 'state_dict' in sd.keys():
-                sd = sd['state_dict']
-            sd = {k: v for k, v in sd.items() if 'foundation_model.model' and 'loss' not in k}
-            msg = self.load_state_dict(sd, strict=False)
-        elif self.model_type == 'marvae':
-            sd = torch.load(path, map_location="cpu")["model"]
-            msg = self.load_state_dict(sd, strict=False)
-        else:
-            raise ValueError(f"Invalid model type: {self.model_type}")
+        channels = (1, 1, 2, 2, 4)
+        self.encoder = Encoder(ch_mult=channels, z_channels=32)
+        self.decoder = Decoder(ch_mult=channels, z_channels=32, attn_resolutions=(16,))
+        self.quant_conv = nn.Conv2d(64, 64, 1)
+        self.post_quant_conv = nn.Conv2d(32, 32, 1)
 
     def encode(self, x):
-        h = self.encoder(x)
-        moments = self.quant_conv(h)
-        if not self.use_variational:
-            moments = torch.cat((moments, torch.ones_like(moments)), 1)
-        posterior = DiagonalGaussianDistribution(moments)
-        return posterior
+        return DiagonalGaussianDistribution(self.quant_conv(self.encoder(x)))
 
     def decode(self, z):
-        z = self.post_quant_conv(z)
-        dec = self.decoder(z)
-        return dec
+        return self.decoder(self.post_quant_conv(z))
 
-    def forward(self, inputs, disable=True, train=True, optimizer_idx=0):
-        if train:
-            return self.training_step(inputs, disable, optimizer_idx)
-        else:
-            return self.validation_step(inputs, disable)
 
 def center_crop_arr(pil_image, image_size):
     """

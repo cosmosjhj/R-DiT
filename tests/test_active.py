@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / 'runtime'), str(ROOT / 'evaluation')]
 from active_batch import RecursionPlan
 from flow_model import RecursiveFlow
-from recursion_schedule import RecursionSchedule, euler_grid, linear_depths
+from recursion_schedule import RecursionSchedule, euler_grid, linear_depths, schedule_from_args
 from budget_schedule import build_depth_plan
 from transport import create_transport
 
@@ -44,7 +44,7 @@ def toy():
 
 class ActiveTests(unittest.TestCase):
     def test_forward_and_gradients(self):
-        for depths in ([6, 2, 5, 3, 4, 2, 6], [4] * 7, [2, 6, 2, 6], [2], [6]):
+        for depths in ([1], [1, 3, 2, 1], [6, 2, 5, 3, 4, 2, 6], [4] * 7, [2, 6, 2, 6], [2], [6]):
             torch.manual_seed(7)
             model = toy()
             reference = deepcopy(model)
@@ -69,6 +69,21 @@ class ActiveTests(unittest.TestCase):
             for labels, mask in model.backbone.records:
                 torch.testing.assert_close(mask, drops[labels])
 
+    def test_previous_prediction_shares_the_recurrent_prefix(self):
+        model = toy()
+        x, t, y = torch.randn(2, 3), torch.rand(2), torch.arange(2)
+        with self.assertRaises(ValueError):
+            model(x, t, y, recursion_steps=3, return_previous=True)
+        model.eval()
+        with self.assertRaises(ValueError):
+            model(x, t, y, recursion_steps=1, return_previous=True)
+        for depth in (2, 5):
+            model.backbone.records.clear()
+            full, previous = model(x, t, y, recursion_steps=depth, return_previous=True)
+            self.assertEqual(len(model.backbone.records), depth)
+            torch.testing.assert_close(full, model(x, t, y, recursion_steps=depth))
+            torch.testing.assert_close(previous, model(x, t, y, recursion_steps=depth - 1))
+
     def test_dropout_once_and_eval_rng(self):
         torch.manual_seed(8)
         model = toy()
@@ -87,6 +102,21 @@ class ActiveTests(unittest.TestCase):
         model(x[:7], t[:7], y[:7], recursion_steps=4)
         torch.testing.assert_close(state, torch.get_rng_state())
         self.assertIsNone(model.backbone.records[-1][1])
+
+    def test_training_overrides(self):
+        args = SimpleNamespace(recursion_steps=None, depth_mode=None, depth_span=None)
+        self.assertEqual(schedule_from_args(args), RecursionSchedule())
+        args.recursion_steps = 11
+        self.assertEqual(schedule_from_args(args).depths, (11,))
+        args.depth_mode = 'adaptive'
+        self.assertEqual(schedule_from_args(args).depths, tuple(range(6, 17)))
+        args.depth_span = 11
+        with self.assertRaises(ValueError):
+            schedule_from_args(args)
+        with self.assertRaises(ValueError):
+            RecursiveFlow(num_blocks=0)
+        with self.assertRaises(ValueError):
+            RecursionSchedule(average=0)
 
     def test_schedule_exact_budget(self):
         schedule = RecursionSchedule()
@@ -121,7 +151,7 @@ class ActiveTests(unittest.TestCase):
         torch.testing.assert_close(torch.get_rng_state(), torch_state, rtol=0, atol=0)
 
     def test_plan_rejects_invalid_depths(self):
-        for depths in ([], [1, 3], [2, 7], [2.5, 4], [[2, 3]]):
+        for depths in ([], [0, 3], [2, 7], [2.5, 4], [[2, 3]]):
             with self.assertRaises(ValueError):
                 RecursionPlan.from_depths(depths)
 
