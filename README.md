@@ -53,10 +53,10 @@ python -m pip install -r requirements.txt
 ```
 
 Choose **L** shared Transformer blocks and **R** passes through the stack when
-training. At evaluation, set **T** for the number of Euler steps. All three take
+training. At evaluation, set **T** for the number of diffusion steps. All three take
 positive integers.
 
-Preview an adaptive schedule on CPU. This example spreads 200 passes across 25 steps.
+Preview a VA-VAE schedule on CPU. This example spreads 200 passes across 25 steps.
 
 ```bash
 python runtime/recursion_schedule.py --R 8 --depth-mode adaptive --T 25
@@ -99,34 +99,33 @@ compares them on ImageNet. The **one-layer** experiments isolate the effect of r
 
 ## Train
 
-[Prepare the ImageNet training split](docs/imagenet.md#prepare-imagenet) with VA-VAE
-before launching a run. The default uses eight GPUs, seven shared blocks, adaptive
-R4 and 80,000 updates.
+[Encode ImageNet](docs/imagenet.md#prepare-imagenet) with the autoencoder for your
+experiment. Both recipes reuse the same Transformer blocks and train for 80,000
+updates by default.
+
+| Recipe | Default model | Objective | Sampler |
+| --- | --- | --- | --- |
+| [VA-VAE](configs/vavae.yaml) | 7 blocks, adaptive R4 | Flow matching | Euler, 49 steps |
+| [SD-VAE](configs/sdvae.yaml) | 3 blocks, fixed R4 | Noise prediction | DDIM, 250 steps |
 
 ```bash
-bash launch.sh
+CONFIG=vavae bash launch.sh
+CONFIG=sdvae L=3 R=4 bash launch.sh
 ```
 
-Setting `R` fixes the pass count. Add `DEPTH_MODE=adaptive` to vary it across
-denoising steps. Both one-layer examples below average eight passes at inference.
-
-```bash
-L=1 R=8 RESULTS_DIR=runs/l1-r8 bash launch.sh
-L=1 R=8 DEPTH_MODE=adaptive DEPTH_SPAN=4 RESULTS_DIR=runs/l1-adaptive-r8 bash launch.sh
-```
-
-See the [training guide](docs/imagenet.md#train) for batch sizes, checkpoints
-and resuming a run.
+Omitting `CONFIG` selects VA-VAE. Setting `R` fixes the pass count. Add
+`DEPTH_MODE=adaptive` to vary it across denoising steps. See the
+[training guide](docs/imagenet.md#train) for one-layer examples and checkpoints.
 
 ## Evaluate
 
-[Install the evaluation dependencies](docs/imagenet.md#evaluate) once. The sampler
-reads L and R from the checkpoint and uses 49 Euler steps by default. Set `T`
-to change the step count.
+[Install the evaluation dependencies](docs/imagenet.md#evaluate) once. Select the
+training recipe and set `T` to change the number of denoising steps. The checkpoint
+supplies L and R.
 
 ```bash
-bash evaluate.sh
-T=25 RESULTS_DIR=runs/l1-r8 bash evaluate.sh
+CONFIG=vavae T=49 bash evaluate.sh
+CONFIG=sdvae T=250 bash evaluate.sh
 ```
 
 Evaluation generates 50,000 images per guidance scale and saves FID, sFID,
@@ -134,11 +133,11 @@ Inception Score, precision and recall in `metrics.json`.
 
 ### Self-guidance
 
-[Self-guidance](docs/imagenet.md#self-guidance) compares the final two passes
-at the same flow time and class label. Try it with the R8 checkpoint above.
+[Self-guidance](docs/imagenet.md#self-guidance) compares the final two VA-VAE
+predictions at the same flow time and class label.
 
 ```bash
-SELF_GUIDANCE=1 RESULTS_DIR=runs/l1-r8 bash evaluate.sh
+SELF_GUIDANCE=1 bash evaluate.sh
 ```
 
 The diamond in Figure 1(c) used a one-layer adaptive R16 model trained for
@@ -150,7 +149,7 @@ At each denoising step, the [model](runtime/flow_model.py) passes its hidden sta
 through the same L blocks R times at a fixed diffusion time. It makes a prediction
 after the last pass.
 
-The [adaptive schedule](runtime/recursion_schedule.py) gives later steps more
+The VA-VAE [adaptive schedule](runtime/recursion_schedule.py) gives later steps more
 passes. The [sampler](evaluation/budget_schedule.py) keeps the total at R × T per
 guidance branch. With the default R4 and 49 steps, it distributes 196 passes as follows.
 
@@ -207,7 +206,7 @@ classifier-free guidance scale 6. Benchmark examples use sample zero for each pr
 ## Acknowledgments
 
 R-DiT builds on [DiT](https://github.com/facebookresearch/DiT/tree/ed81ce2229091fd4ecc9a223645f95cf379d582b) by William Peebles and Saining Xie.
-The ImageNet implementation uses [LightningDiT](https://github.com/hustvl/LightningDiT) and [VA-VAE](https://huggingface.co/hustvl/vavae-imagenet256-f16d32-dinov2).
+The flow implementation uses [LightningDiT](https://github.com/hustvl/LightningDiT) and [VA-VAE](https://huggingface.co/hustvl/vavae-imagenet256-f16d32-dinov2).
 For text-to-image generation, we adapt the [MiniT2I](https://github.com/PeppaKing8/minit2i-jax) MMDiT backbone from [Looped-DiT](https://github.com/OpenSenseNova/Looped-DiT).
 
 [Citation](CITATION.cff) · [DiT license](LICENSE.txt) · [Component licenses](licenses/)

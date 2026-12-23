@@ -3,39 +3,49 @@
 import torch
 from torch import nn
 from models.models import DiT, RMSNorm
+from recipes import load_recipe
 
 
-class RecursiveFlow(nn.Module):
-    def __init__(self, qknorm=True, max_recursion_steps=6, num_blocks=7):
+class RecursiveDiT(nn.Module):
+    shared_dropout = True
+
+    def __init__(self, qknorm=None, max_recursion_steps=6, num_blocks=7, config="vavae"):
         super().__init__()
         if type(num_blocks) is not int or num_blocks < 1:
             raise ValueError("L must be a positive integer")
         if type(max_recursion_steps) is not int or max_recursion_steps < 1:
             raise ValueError("Recursion capacity must be a positive integer")
+        recipe = load_recipe(config)
         self.num_blocks = num_blocks
+        self.shared_dropout = config == "vavae"
+        if qknorm is None:
+            qknorm = recipe.qknorm
+        # SD-VAE initializes its full recursion embedding in the original DiT constructor.
+        initial_capacity = max_recursion_steps if config == "sdvae" else 4
         self.backbone = DiT(
-            input_size=16,
-            patch_size=1,
-            in_channels=32,
-            hidden_size=1152,
+            input_size=recipe.latent_shape[1],
+            patch_size=recipe.patch_size,
+            in_channels=recipe.latent_shape[0],
+            hidden_size=recipe.width,
             depth=num_blocks,
-            num_heads=16,
+            num_heads=recipe.heads,
             learn_sigma=False,
             ffn_type="swiglu",
             use_qknorm=qknorm,
-            use_rope=True,
-            use_rmsnorm=True,
+            use_rope=recipe.rope,
+            use_rmsnorm=recipe.rmsnorm,
             wo_shift=False,
-            max_recursion_steps=4,
+            max_recursion_steps=initial_capacity,
             hidden_state_recursion=True,
             recur_embed_mode="discrete_all",
             recur_memory_mode="none",
             recur_softmax_memory_mode="none",
         )
         # Use RMSNorm in the output head to match the VA-VAE checkpoints.
-        self.backbone.final_layer.norm_final = RMSNorm(1152)
-        self.max_recursion_steps = max(4, int(max_recursion_steps))
-        if self.max_recursion_steps > 4:
+        if recipe.rmsnorm:
+            self.backbone.final_layer.norm_final = RMSNorm(recipe.width)
+        self.max_recursion_steps = max(initial_capacity, max_recursion_steps)
+        if self.max_recursion_steps > initial_capacity:
             # Preserve every existing R4 weight and its initialization RNG sequence.
             old = self.backbone.recur_k_embedder.weight.detach()
             with torch.random.fork_rng(devices=[]):
@@ -60,8 +70,13 @@ class RecursiveFlow(nn.Module):
             raise ValueError("Supply exactly one fixed depth or per-sample recursion plan")
         if return_previous and (self.training or recursion_plan is not None):
             raise ValueError("The previous prediction is only available at a fixed depth in eval mode")
-        # One class decision per original example, reused throughout its trajectory.
-        if force_drop_ids is None and self.training and self.backbone.y_embedder.dropout_prob > 0:
+        # The flow recipe shares class dropout. Original SD-VAE DiT draws it per pass.
+        if (
+            self.shared_dropout
+            and force_drop_ids is None
+            and self.training
+            and self.backbone.y_embedder.dropout_prob > 0
+        ):
             force_drop_ids = (
                 torch.rand(y.shape[0], device=y.device) < self.backbone.y_embedder.dropout_prob
             )
@@ -116,3 +131,7 @@ class RecursiveFlow(nn.Module):
             # Do not detach: earlier passes receive gradients from all subsequent passes.
             hidden = hidden[:remaining]
         return torch.cat(finished[::-1], dim=0)[inverse].float()
+
+
+# Backward-compatible name for the ImageNet flow model.
+RecursiveFlow = RecursiveDiT

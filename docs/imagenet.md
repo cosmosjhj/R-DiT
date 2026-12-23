@@ -4,42 +4,66 @@ Run these commands from the repository root after [installing the ImageNet depen
 
 ## Prepare ImageNet
 
-The ImageNet pipeline uses **VA-VAE** (f16d32) and expects `32 × 16 × 16` latents.
-The earlier [SD-VAE implementation](https://github.com/cosmosjhj/R-DiT/tree/0e0bed6aefcbbf42a670e83dbb7feb019d206624)
-uses `4 × 32 × 32` latents and separate training and sampling scripts.
+Choose the autoencoder before extraction. Each recipe has its own cache and run
+directory. The examples use eight BF16-capable CUDA GPUs and NCCL.
 
-The examples use eight BF16-capable CUDA GPUs and NCCL. Arrange ImageNet-1K training
-images in one folder per class. Allow at least 40 GiB plus filesystem overhead for
-about 2.56 million cache files. If you have a compatible cache, set `LATENTS_DIR`
-and skip to [training](#train).
+| Setting | [VA-VAE](../configs/vavae.yaml) | [SD-VAE](../configs/sdvae.yaml) |
+| --- | --- | --- |
+| Latents | 32 × 16 × 16 | 4 × 32 × 32 |
+| Patch size | 1 × 1 | 2 × 2 |
+| Cache | `data/latents` | `data/sdvae` |
+| Run | `runs/train-80k` | `runs/sdvae` |
+| Global batch | 1,024 | 256 |
+| Raw feature storage | 40 GiB | 20 GiB |
+
+Arrange ImageNet-1K training images in one folder per class. Allow extra space for
+about 2.56 million files per cache. Use an empty output directory for each extraction.
+If you already have a compatible cache, set `LATENTS_DIR` and skip to [training](#train).
 
 ```bash
 export IMAGENET_TRAIN=/path/to/imagenet/train
+```
+
+### VA-VAE
+
+```bash
 python evaluation/download_assets.py --only decoder.pt
-torchrun --standalone --nproc-per-node=8 extract_latents.py \
+python -m torch.distributed.run --standalone --nproc-per-node=8 extract_latents.py --config vavae \
   --data-path "$IMAGENET_TRAIN" --features-path data/latents
 ```
 
-### Latent cache and reproducibility
+The launcher estimates per-channel statistics from 10,000 images using seed 0
+when `latents_stats.pt` is missing. Set `LATENT_STATS_PATH` to reuse statistics
+for the same absolute cache path.
 
-The [extractor](../extract_latents.py) center-crops each image, randomly flips it
-horizontally and samples a latent with the [pinned encoder](../evaluation/assets.json).
-Fresh extractions can differ. The cache contains `latent_metadata.json`,
-`imagenet256_features/` and `imagenet256_labels/`.
+### SD-VAE
 
-If `latents_stats.pt` is missing, the launcher estimates channel statistics from
-10,000 images using seed 0. Set `LATENT_STATS_PATH` to reuse statistics for the
-same absolute cache path.
+```bash
+python -m torch.distributed.run --standalone --nproc-per-node=8 extract_latents.py --config sdvae \
+  --data-path "$IMAGENET_TRAIN" --features-path data/sdvae
+```
+
+The first run downloads the [frozen SD-VAE](https://huggingface.co/stabilityai/sd-vae-ft-ema/tree/f04b2c4b98319346dad8c65879f680b1997b204a)
+through Diffusers. The extractor multiplies each latent by `0.18215` once. Sampling
+reverses this scaling before decoding. SD-VAE skips channel normalization.
+
+Both [extraction paths](../extract_latents.py) center-crop each image, randomly
+flip it horizontally and sample one latent. A cache contains `latent_metadata.json`,
+`imagenet256_features/` and `imagenet256_labels/`. Re-extract older caches that
+lack encoder metadata.
 
 ## Train
 
+Choose one run below. VA-VAE is the default. Set `L` for the number of shared
+blocks and `R` for a fixed pass count. Adaptive mode varies the pass count around R.
+
 ```bash
-bash launch.sh
+CONFIG=vavae bash launch.sh
+CONFIG=sdvae L=3 R=4 bash launch.sh
 ```
 
-The [default run](../launch.sh) trains seven blocks for 80,000 updates with adaptive
-R4. Setting `R` alone fixes the pass count. These one-layer examples use eight
-passes at every step and an adaptive range of four to twelve, respectively.
+These one-layer VA-VAE examples use eight fixed passes and an adaptive range of
+four to twelve, respectively. Give each experiment its own `RESULTS_DIR`.
 
 ```bash
 L=1 R=8 RESULTS_DIR=runs/l1-r8 bash launch.sh
@@ -48,50 +72,58 @@ L=1 R=8 DEPTH_MODE=adaptive DEPTH_SPAN=4 RESULTS_DIR=runs/l1-adaptive-r8 bash la
 
 ### Batch size, checkpoints and resuming a run
 
-The default global batch is 1,024 images across eight GPUs, with 32 images per GPU
-and four accumulation steps. When changing `CUDA_VISIBLE_DEVICES`, choose a
-`MICRO_BATCH_SIZE` so the GPU count times the microbatch size divides 1,024.
+The [launcher](../launch.sh) defaults to 80,000 updates with 32 images per GPU.
+When changing `CUDA_VISIBLE_DEVICES`, choose a `MICRO_BATCH_SIZE` so the GPU count
+times the microbatch size divides the global batch.
 
-Each run saves `config.json` and `throughput.jsonl` under `RESULTS_DIR` (default
-`runs/train-80k`). The trainer writes `checkpoints/latest.pt` every 1,000 updates
-and a numbered checkpoint every 20,000 updates.
-
-Resume with the same data path, GPU count, batch sizes, L and recursion schedule.
-Only load trusted checkpoints. They include optimizer and random number generator state.
+The trainer writes `checkpoints/latest.pt` every 1,000 updates and a numbered
+checkpoint every 20,000 updates. Resume with the same recipe, data path, GPU count,
+batch sizes, L and recursion schedule. Only load trusted checkpoints.
 
 ```bash
 RESUME=runs/train-80k/checkpoints/latest.pt bash launch.sh
+CONFIG=sdvae RESUME=runs/sdvae/checkpoints/latest.pt bash launch.sh
 ```
 
 ## Evaluate
 
 Keep the training environment active. The [evaluation script](../evaluate.sh) uses a
-separate environment for the TensorFlow metrics.
+separate environment for TensorFlow metrics. Both recipes use the same reference
+statistics and Inception weights.
 
 ```bash
-python evaluation/download_assets.py
+python evaluation/download_assets.py --only reference.npz inception.pb
 python3.12 -m venv .venv-eval
 .venv-eval/bin/python -m pip install -r requirements-eval.txt
-bash evaluate.sh
 ```
 
-By default, evaluation loads the EMA weights from `checkpoints/0080000.pt` and
-generates 50,000 images at each classifier-free guidance (CFG) scale of 10, 15
-and 20. Allow 9.2 GiB per scale for the sample archive plus space for PNGs.
-
-The checkpoint supplies L and R. Set `RESULTS_DIR` to select a run, `CHECKPOINT_STEP`
-to select a checkpoint and `T` to change the number of Euler steps (default 49).
+VA-VAE also needs `assets/decoder.pt` from [extraction](#va-vae). Its default
+evaluation sweeps classifier-free guidance (CFG) scales 10, 15 and 20.
 
 ```bash
+CONFIG=vavae bash evaluate.sh
 T=25 RESULTS_DIR=runs/l1-r8 bash evaluate.sh
 ```
 
-Each `evaluation/cfg*/metrics.json` reports FID, sFID, Inception Score, precision
-and recall. Setting `T` adds a subdirectory such as `evaluation/t25/`.
+SD-VAE uses deterministic DDIM with 250 steps by default. Set `SAMPLER=ddpm`
+for stochastic sampling. Both support 1–1,000 steps. As in the original SD-VAE
+script, `CFG_SCALE=0` uses the class label alone. Values above 1 enable CFG on
+all four channels.
+
+```bash
+CONFIG=sdvae T=250 bash evaluate.sh
+CONFIG=sdvae SAMPLER=ddpm T=100 CFG_SCALE=1.5 bash evaluate.sh
+```
+
+Both recipes load EMA weights from `checkpoints/0080000.pt` by default. Use
+`RESULTS_DIR` and `CHECKPOINT_STEP` to select a different run or update. Each scale
+generates 50,000 images and needs about 9.2 GiB for the archive plus space for
+PNGs. Find `metrics.json` under the run’s `evaluation/` directory, for example
+`evaluation/ddim/t250/cfg0/` for SD-VAE.
 
 ## Self-guidance
 
-[Self-guidance](../evaluation/recursion_guidance.py) compares the final two passes at
+This option applies to VA-VAE only. [Self-guidance](../evaluation/recursion_guidance.py) compares the final two passes at
 the same flow time and class label. It reuses the hidden state from one model and
 requires at least two passes at each guided step.
 
@@ -112,6 +144,19 @@ and point `RESULTS_DIR` to its run directory.
 
 ## Default model, training and sampling settings
 
+### SD-VAE controlled experiments
+
+The three-layer model uses width 768, 12 heads, LayerNorm and SwiGLU without
+RoPE or QK normalization. Each image draws a uniform timestep from 1,000 linear
+noise levels. The [diffusion objective](../runtime/diffusion.py) supervises the
+last pass with noise MSE and uses fixed variance. Optional adaptive recursion gives
+more passes to lower noise levels. Class dropout is sampled on each pass.
+
+AdamW uses a learning rate of 0.0001, betas (0.9, 0.999), zero weight decay and
+gradient clipping at norm 1. Both recipes use BF16 training and EMA decay 0.9999.
+
+### VA-VAE scaling experiments
+
 | Setting | ImageNet 256 × 256 |
 | --- | --- |
 | Denoiser | 186,453,009 parameters, width 1,152, 16 heads |
@@ -119,7 +164,7 @@ and point `RESULTS_DIR` to its run directory.
 | Optimizer | AdamW, learning rate 0.0002, betas (0.9, 0.95), zero weight decay |
 | Sampling | EMA decay 0.9999, Euler timestep shift 0.3 |
 
-The [trainer](../runtime/train_flow.py) draws each image’s flow time independently
+The [trainer](../runtime/train.py) draws each image’s flow time independently
 from a sigmoid-transformed standard normal. This gives an average of 4.9717 passes
 during training. The model sorts the batch by depth, removes each image after
 its final pass and restores the original order. Each image keeps the same class

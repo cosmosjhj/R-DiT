@@ -10,21 +10,36 @@ export TORCHINDUCTOR_CACHE_DIR="$ROOT/.cache/rdit/inductor"
 export TRITON_CACHE_DIR="$ROOT/.cache/rdit/triton"
 
 PYTHON="${RDIT_PYTHON:-python}"
-DATA="${LATENTS_DIR:-${VAVAE_DATA_PATH:-$ROOT/data/latents}}"
-STATS="${LATENT_STATS_PATH:-${VAVAE_STATS_PATH:-$DATA/latents_stats.pt}}"
-
-# With no overrides, preserve the released adaptive R4 command.
+config="${CONFIG:-vavae}"
 capacity="${MAX_RECURSION_STEPS:-0}"
-if [[ -z "${R:-}${DEPTH_MODE:-}${DEPTH_SPAN:-}${MAX_RECURSION_STEPS:-}" ]]; then
-  capacity=6
-fi
+case "$config" in
+  vavae)
+    DATA="${LATENTS_DIR:-${VAVAE_DATA_PATH:-$ROOT/data/latents}}"
+    STATS="${LATENT_STATS_PATH:-${VAVAE_STATS_PATH:-$DATA/latents_stats.pt}}"
+    run="$ROOT/runs/train-80k"
+    layers=7
+    batch=1024
+    options=(--stats "$STATS" --recursion-sampling-points 50)
+    if [[ -z "${R:-}${DEPTH_MODE:-}${DEPTH_SPAN:-}${MAX_RECURSION_STEPS:-}" ]]; then
+      capacity=6
+    fi
+    ;;
+  sdvae)
+    DATA="${LATENTS_DIR:-$ROOT/data/sdvae}"
+    run="$ROOT/runs/sdvae"
+    layers=3
+    batch=256
+    options=()
+    R="${R:-4}"
+    ;;
+  *) echo "Choose CONFIG=vavae or CONFIG=sdvae" >&2; exit 1 ;;
+esac
 CMD=("$PYTHON" -m torch.distributed.run --nproc_per_node="${#GPUS[@]}" --master_port="${MASTER_PORT:-29689}"
- "$ROOT/runtime/train_flow.py" --data "$DATA" --stats "$STATS"
- --output "${RESULTS_DIR:-$ROOT/runs/train-80k}"
- --recursion-sampling-points 50
- --L "${L:-7}" --max-recursion-steps "$capacity"
- --qk-norm --no-activation-checkpoint --gradient-as-bucket-view
- --max-steps "${MAX_STEPS:-80000}" --global-batch "${GLOBAL_BATCH_SIZE:-1024}"
+ "$ROOT/runtime/train.py" --config "$config" --data "$DATA" "${options[@]}"
+ --output "${RESULTS_DIR:-$run}"
+ --L "${L:-$layers}" --max-recursion-steps "$capacity"
+ --gradient-as-bucket-view
+ --max-steps "${MAX_STEPS:-80000}" --global-batch "${GLOBAL_BATCH_SIZE:-$batch}"
  --micro-batch "${MICRO_BATCH_SIZE:-32}" --workers "${NUM_WORKERS:-8}"
  --log-every "${LOG_EVERY:-100}" --ckpt-every "${CKPT_EVERY:-20000}"
  --recovery-every "${RECOVERY_EVERY:-1000}"
@@ -38,6 +53,8 @@ if [[ "${DRY_RUN:-0}" == 1 ]]; then
  printf '%q ' "${CMD[@]}"; printf '\n'
 else
  mkdir -p "$TMPDIR" "$TORCHINDUCTOR_CACHE_DIR" "$TRITON_CACHE_DIR"
- "$PYTHON" "$ROOT/runtime/latent_data.py" "$DATA" "$STATS"
+ if [[ "$config" == vavae ]]; then
+   "$PYTHON" "$ROOT/runtime/latent_data.py" "$DATA" "$STATS"
+ fi
  exec "${CMD[@]}"
 fi

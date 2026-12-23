@@ -8,3 +8,5 @@ torchdiffeq==0.2.5
 Pillow
 tqdm
 requests
+PyYAML>=6
+diffusers>=0.36,<0.37

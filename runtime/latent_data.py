@@ -1,4 +1,4 @@
-"""Read cached VA-VAE latents and compute per-channel normalization statistics."""
+"""Validate ImageNet caches and normalize VA-VAE latents."""
 
 import json
 from pathlib import Path
@@ -6,14 +6,25 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import torch
 from torch.utils.data import Dataset
+from recipes import load_recipe, SD_VAE, SD_REVISION
 
 
 class Latents(Dataset):
-    def __init__(self, path, stats_path, normalize=True):
+    def __init__(self, path, stats_path=None, normalize=True, config="vavae"):
         self.path = Path(path)
         self.metadata = json.loads((self.path / "latent_metadata.json").read_text())
-        if self.metadata["tokenizer"] != "vavae" or self.metadata["sample_shape"] != [32, 16, 16]:
-            raise ValueError("Expected VA-VAE f16d32 ImageNet256 latents")
+        recipe = load_recipe(config)
+        self.shape = tuple(recipe.latent_shape)
+        if self.metadata["tokenizer"] != config or self.metadata["sample_shape"] != recipe.latent_shape:
+            raise ValueError(f"Expected {config} ImageNet256 latents of shape {self.shape}")
+        if config == "sdvae":
+            if (
+                self.metadata.get("latent_multiplier") != recipe.multiplier
+                or self.metadata.get("encoder") != SD_VAE
+                or self.metadata.get("revision") != SD_REVISION
+            ):
+                raise ValueError("SD-VAE encoder or latent scale differs from the training recipe")
+            normalize = False
         self.count = int(self.metadata["num_samples"])
         self.stats = torch.load(stats_path, weights_only=True) if normalize else None
         if self.stats and (
@@ -27,9 +38,11 @@ class Latents(Dataset):
         return self.count  # exclude the distributed extractor's padded final sample
 
     def feature(self, idx):
-        x = torch.from_numpy(np.load(self.path / "imagenet256_features" / f"{idx}.npy")).reshape(
-            32, 16, 16
-        )
+        x = torch.from_numpy(np.load(self.path / "imagenet256_features" / f"{idx}.npy"))
+        if x.shape == (1, *self.shape):
+            x = x[0]
+        if tuple(x.shape) != self.shape:
+            raise ValueError(f"Invalid latent shape at index {idx}, expected {self.shape}")
         return x.float()
 
     def __getitem__(self, idx):

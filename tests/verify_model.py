@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "runtime"))
 
 import torch
 from active_batch import RecursionPlan
-from flow_model import RecursiveFlow
+from flow_model import RecursiveFlow, RecursiveDiT
 
 # Recorded by the original 80K training pipeline before the first optimizer step.
 EXPECTED = "6250919bd34560f98113ec10432da36dcfd1f64df38a6de3d2199af4dc0745cb"
@@ -60,5 +60,30 @@ def main():
     print("Both self-guidance predictions match independent passes.")
 
 
+@torch.no_grad()
+def verify_sdvae():
+    # Seed-0 DiT-SSS/768/2 from the original SD-VAE implementation.
+    torch.manual_seed(0)
+    model = RecursiveDiT(config="sdvae", num_blocks=3, max_recursion_steps=4).eval()
+    digest = hashlib.sha256()
+    for value in model.backbone.state_dict().values():
+        digest.update(value.contiguous().numpy().tobytes())
+    if digest.hexdigest() != "f0d8cd32a41fbd54a3f9a12593f5ad001ab9a2293949595d47e1e60077258d77":
+        raise RuntimeError("SD-VAE backbone initialization differs from the original DiT")
+    model.backbone.final_layer.linear.weight.normal_(std=0.01)
+    x = torch.randn(2, 4, 32, 32)
+    t = torch.tensor([200, 900])
+    y = torch.tensor([12, 37])
+    depths = [4, 2]
+    actual = model(x, t, y, recursion_plan=RecursionPlan.from_depths(depths, 4))
+    expected = torch.cat([
+        model(x[i:i+1], t[i:i+1], y[i:i+1], recursion_steps=k)
+        for i, k in enumerate(depths)
+    ])
+    torch.testing.assert_close(actual, expected, rtol=1e-4, atol=2e-5)
+    print("SD-VAE initialization and mixed-depth predictions verified.")
+
+
 if __name__ == "__main__":
     main()
+    verify_sdvae()

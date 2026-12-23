@@ -1,0 +1,10 @@
+latent_shape: [4, 32, 32]
+patch_size: 2
+width: 768
+heads: 12
+rope: false
+rmsnorm: false
+qknorm: false
+lr: 0.0001
+betas: [0.9, 0.999]
+grad_clip: 1.0
