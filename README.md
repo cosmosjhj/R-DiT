@@ -1,11 +1,11 @@
 <h1 align="center">R-DiT: Recursive Diffusion Transformers</h1>
 
 <p align="center">
+  <a href="#imagenet-setups">ImageNet setups</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#results">Results</a> ·
   <a href="#how-recursion-works">Method</a> ·
-  <a href="#train">Train</a> ·
-  <a href="#evaluate">Evaluate</a> ·
+  <a href="#training-and-evaluation">Train &amp; evaluate</a> ·
   <a href="#text-to-image">Compare</a> ·
   <a href="CITATION.cff">Cite</a>
 </p>
@@ -39,6 +39,18 @@ denoising steps. The diagram illustrates 1–4 passes.
 
 </details>
 
+## ImageNet setups
+
+| ImageNet 256 × 256 | [SD-VAE](configs/sdvae.yaml) · Controlled experiments | [VA-VAE](configs/vavae.yaml) · Scaling experiments |
+| --- | --- | --- |
+| Latents | 4 × 32 × 32 | 32 × 16 × 16 |
+| Patch size | 2 × 2 | 1 × 1 |
+| Backbone | Width 768, LayerNorm | Width 1,152, RMSNorm, RoPE, QK-Norm |
+| Shared blocks (L) | 3 | 7 |
+| Passes per step (R) | Fixed at 4 | Adaptive, 2–6 (mean 4) |
+| Training objective | Noise prediction | Flow matching |
+| Sampler and steps (T) | DDIM, 250 steps | Euler, 49 steps |
+
 ## Quick start
 
 For ImageNet, install the dependencies on Linux with Python 3.12. For text-to-image
@@ -52,27 +64,50 @@ source .venv/bin/activate
 python -m pip install -r requirements.txt
 ```
 
-Choose **L** shared Transformer blocks and **R** passes through the stack when
-training. At evaluation, set **T** for the number of diffusion steps. All three take
-positive integers.
+<a name="train"></a>
+<a name="evaluate"></a>
 
-Preview a VA-VAE schedule on CPU. This example spreads 200 passes across 25 steps.
+### Training and evaluation
+
+[Encode ImageNet](docs/imagenet.md#prepare-imagenet) with your chosen autoencoder
+and [install the evaluation dependencies](docs/imagenet.md#evaluate). Both setups
+train for 80,000 updates by default.
+
+**SD-VAE**
 
 ```bash
-python runtime/recursion_schedule.py --R 8 --depth-mode adaptive --T 25
+CONFIG=sdvae L=3 R=4 bash launch.sh
+CONFIG=sdvae T=250 bash evaluate.sh
 ```
+
+**VA-VAE** (default)
+
+```bash
+CONFIG=vavae L=7 R=4 DEPTH_MODE=adaptive bash launch.sh
+CONFIG=vavae T=49 bash evaluate.sh
+```
+
+Setting `R` alone fixes the pass count. Add `DEPTH_MODE=adaptive` to vary it
+across denoising steps. Evaluation reads L and R from the checkpoint and uses
+`T` for the number of denoising steps.
+
+Evaluation saves metrics for 50,000 images per guidance scale in `metrics.json`.
+See the [ImageNet guide](docs/imagenet.md#train) for one-layer runs and checkpoints.
 
 <details>
 <summary>Check the installation without data or weights</summary>
 
+Preview the VA-VAE schedule on CPU and check both models.
+
 ```bash
+python runtime/recursion_schedule.py --R 8 --depth-mode adaptive --T 25
 DRY_RUN=1 bash launch.sh
 DRY_RUN=1 bash evaluate.sh
 OMP_NUM_THREADS=2 TORCH_COMPILE_DISABLE=1 python -m unittest discover -s tests -v
 OMP_NUM_THREADS=4 python tests/verify_model.py
 ```
 
-The last command checks the full model’s initialization and compares batched
+The last command checks both models’ initial weights and compares batched
 predictions with individual predictions.
 
 </details>
@@ -96,40 +131,6 @@ compares them on ImageNet. The **one-layer** experiments isolate the effect of r
   5.67 at 24 passes on average. The diamond marks a longer run with [self-guidance](#self-guidance).
 - **(d) Text-to-image.** At 580K updates, GenEval rises from 13.46 at one pass to
   81.12 with adaptive R24. The recursive model uses more compute per update.
-
-## Train
-
-[Encode ImageNet](docs/imagenet.md#prepare-imagenet) with the autoencoder for your
-experiment. Both recipes reuse the same Transformer blocks and train for 80,000
-updates by default.
-
-| Recipe | Default model | Objective | Sampler |
-| --- | --- | --- | --- |
-| [VA-VAE](configs/vavae.yaml) | 7 blocks, adaptive R4 | Flow matching | Euler, 49 steps |
-| [SD-VAE](configs/sdvae.yaml) | 3 blocks, fixed R4 | Noise prediction | DDIM, 250 steps |
-
-```bash
-CONFIG=vavae bash launch.sh
-CONFIG=sdvae L=3 R=4 bash launch.sh
-```
-
-Omitting `CONFIG` selects VA-VAE. Setting `R` fixes the pass count. Add
-`DEPTH_MODE=adaptive` to vary it across denoising steps. See the
-[training guide](docs/imagenet.md#train) for one-layer examples and checkpoints.
-
-## Evaluate
-
-[Install the evaluation dependencies](docs/imagenet.md#evaluate) once. Select the
-training recipe and set `T` to change the number of denoising steps. The checkpoint
-supplies L and R.
-
-```bash
-CONFIG=vavae T=49 bash evaluate.sh
-CONFIG=sdvae T=250 bash evaluate.sh
-```
-
-Evaluation generates 50,000 images per guidance scale and saves FID, sFID,
-Inception Score, precision and recall in `metrics.json`.
 
 ### Self-guidance
 
