@@ -18,6 +18,7 @@ import argparse
 import io
 import json
 import zlib
+from importlib.util import find_spec
 from pathlib import Path
 
 import torch
@@ -105,6 +106,11 @@ def main() -> None:
     parser.add_argument("--prompt-length", type=int, default=256)
     parser.add_argument("--tokenizer", default="google/flan-t5-large")
     args = parser.parse_args()
+    if args.hf_dataset and find_spec("datasets") is None:
+        parser.error(
+            "--hf-dataset requires Hugging Face Datasets. "
+            "Run python -m pip install -r t2i/requirements-hf.txt"
+        )
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)

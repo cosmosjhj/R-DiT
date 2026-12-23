@@ -49,6 +49,13 @@ For pretokenized data, [make_chunks.py](scripts/make_chunks.py) converts full
 chunks from WebDataset shards. Set `dataset: chunks` and `chunk_dirs` to a list
 of directories containing the resulting `chunk_*.pt` files.
 
+To stream a Hugging Face dataset with `make_chunks.py --hf-dataset`, install
+the [optional dependencies](requirements-hf.txt). This includes the base T2I packages.
+
+```bash
+python -m pip install -r t2i/requirements-hf.txt
+```
+
 </details>
 
 ## Pretrain

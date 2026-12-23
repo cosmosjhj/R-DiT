@@ -80,7 +80,9 @@ generates 50,000 images at each classifier-free guidance (CFG) scale of 10, 15
 and 20. Allow 9.2 GiB per scale for the sample archive plus space for PNGs.
 
 The checkpoint supplies L and R. Set `RESULTS_DIR` to select a run, `CHECKPOINT_STEP`
-to select a checkpoint and `T` to change the number of Euler steps (default 49).
+to select a checkpoint and `T` to change the number of Euler updates. The default
+VA-VAE grid has 50 points, including both endpoints, so `T=49` reproduces it.
+Setting `T=50` uses 51 grid points.
 
 ```bash
 T=25 RESULTS_DIR=runs/l1-r8 bash evaluate.sh
