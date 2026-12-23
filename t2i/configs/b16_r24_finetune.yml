@@ -1,0 +1,36 @@
+# Example schedule based on the R24 gallery range.
+image_size: 512
+patch_size: 16
+loop_split: [0, 1, 0]
+depth_mode: adaptive
+average_depth: 24
+depth_span: 8
+num_loops: 24
+canonical_steps: 100
+max_recursion_steps: 36
+text_encoder: google/flan-t5-large
+dataset: webdataset
+shuffle_buffer: 1000
+num_workers: 2
+prefetch_factor: 2
+batch_size: 1024
+micro_batch_size: 4
+num_steps: 580000
+warmup_steps: 0
+learning_rate: 0.0004
+log_every: 10
+ckpt_every: 1000
+sample_every: 0
+webdataset_sources:
+  blip3o_60k:
+    path: ${DATA_ROOT}/finetune/blip3o_60k
+    weight: 0.06
+  dalle3:
+    path: ${DATA_ROOT}/finetune/dalle3
+    weight: 0.016
+  sharegpt4o:
+    path: ${DATA_ROOT}/finetune/sharegpt4o
+    weight: 0.04
+  fine_t2i:
+    path: ${DATA_ROOT}/finetune/fine_t2i
+    weight: 0.116

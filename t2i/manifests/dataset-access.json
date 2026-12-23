@@ -1,0 +1,52 @@
+{
+  "sources": [
+    {
+      "name": "cc12m_captions",
+      "repo": "CaptionEmporium/conceptual-captions-cc12m-llavanext",
+      "url": "https://huggingface.co/datasets/CaptionEmporium/conceptual-captions-cc12m-llavanext",
+      "allow_patterns": [
+        "*.jsonl.gz"
+      ],
+      "revision": "1c24bdba3f81257082612654ba72fe18a83c7a37",
+      "matching_files": 1,
+      "download_bytes": 3577232003,
+      "anonymous_readable": true
+    },
+    {
+      "name": "cc12m_images_archive",
+      "repo": "pixparse/cc12m-wds",
+      "url": "https://huggingface.co/datasets/pixparse/cc12m-wds",
+      "allow_patterns": [
+        "cc12m-train-*.tar"
+      ],
+      "revision": "796118f2eabdb9984f23f7f15d1e74d388612fc6",
+      "matching_files": 2176,
+      "download_bytes": 1182794567680,
+      "anonymous_readable": true
+    },
+    {
+      "name": "fluxreason",
+      "repo": "LucasFang/FLUX-Reason-6M",
+      "url": "https://huggingface.co/datasets/LucasFang/FLUX-Reason-6M",
+      "allow_patterns": [
+        "*.parquet"
+      ],
+      "revision": "a92fe58364cbd2273dc10938184f995388052185",
+      "matching_files": 1180,
+      "download_bytes": 882376817470,
+      "anonymous_readable": true
+    },
+    {
+      "name": "fluxreason_captions",
+      "repo": "zlab-princeton/i1-captions",
+      "url": "https://huggingface.co/datasets/zlab-princeton/i1-captions",
+      "allow_patterns": [
+        "fluxreason/*.parquet"
+      ],
+      "revision": "fe6c43b0133682265ff42e0b1f4bba251800bd86",
+      "matching_files": 6,
+      "download_bytes": 9577341722,
+      "anonymous_readable": true
+    }
+  ]
+}

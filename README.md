@@ -1,19 +1,12 @@
-<h1 align="center">R-DiT: Recursive Diffusion Transformers</h1>
+<h1 align="center">R-DiT for Text-to-Image Generation</h1>
 
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
-  <a href="#results">Results</a> ·
-  <a href="#how-recursion-works">Method</a> ·
-  <a href="#train">Train</a> ·
-  <a href="#evaluate">Evaluate</a> ·
+  <a href="t2i/README.md">Train</a> ·
+  <a href="#sample">Sample</a> ·
   <a href="#text-to-image">Compare</a> ·
-  <a href="CITATION.cff">Cite</a>
+  <a href="https://github.com/cosmosjhj/R-DiT/tree/main">ImageNet</a>
 </p>
-
-[![Figure 2. At left, shared Transformer blocks refine a hidden state before a single prediction. At right, the model makes more passes as the image becomes clearer.](docs/figure-2.png)](docs/figure-2.png)
-
-**Figure 2.** Each pass refines the hidden state. R-DiT takes more passes at later
-denoising steps. The diagram illustrates 1–4 passes.
 
 <p align="center">
   <a href="docs/t2i/kingfisher-r24.png"><img width="24%" src="docs/t2i/kingfisher-r24.png" title="A wildlife photograph of a turquoise kingfisher perched on a copper-colored branch above a still forest stream. Side profile, vivid orange breast, soft green background, natural morning light." alt="Turquoise kingfisher with an orange breast perched on a branch"></a>
@@ -41,128 +34,55 @@ denoising steps. The diagram illustrates 1–4 passes.
 
 ## Quick start
 
-For ImageNet, install the dependencies on Linux with Python 3.12. For text-to-image
-training and sampling, see the [`t2i` branch](https://github.com/cosmosjhj/R-DiT/tree/t2i).
+The [shared MMDiT blocks](t2i/recursive/model.py) update both image and text tokens.
+A frozen FLAN-T5-Large encoder supplies the text features. The model generates
+512 × 512 images directly in pixel space.
 
 ```bash
-git clone https://github.com/cosmosjhj/R-DiT.git
+git clone --branch t2i https://github.com/cosmosjhj/R-DiT.git
 cd R-DiT
 python3.12 -m venv .venv
 source .venv/bin/activate
-python -m pip install -r requirements.txt
+python -m pip install -r t2i/requirements.txt
 ```
 
-Choose **L** shared Transformer blocks and **R** passes through the stack when
-training. At evaluation, set **T** for the number of Euler steps. All three take
-positive integers.
-
-Preview an adaptive schedule on CPU. This example spreads 200 passes across 25 steps.
+Preview the schedule or run the CPU tests without downloading data or weights.
 
 ```bash
-python runtime/recursion_schedule.py --R 8 --depth-mode adaptive --T 25
+python -m t2i.recursive.train --config t2i/configs/b16_r8.yml --output runs/r8 --dry-run
+OMP_NUM_THREADS=2 python -m pytest -q t2i/tests
 ```
 
-<details>
-<summary>Check the installation without data or weights</summary>
+| Configuration | Passes per denoising step |
+| --- | --- |
+| [B/16 fixed R1](t2i/configs/b16_r1.yml) | 1 |
+| [B/16](t2i/configs/b16_r8.yml) and [B/32](t2i/configs/b32_r8.yml) adaptive R8 | 4–12 |
+| [B/16 adaptive R24](t2i/configs/b16_r24.yml) | 16–32 |
+
+The presets use one shared block. Set `--L` for the number of blocks and `--R`
+for passes per prediction. Add `--depth-mode adaptive` to use R as the sampling average.
+
+The [training guide](t2i/README.md) covers data preparation, pretraining and
+fine-tuning. The R24 preset uses the same pass range as the gallery. The original
+580K configuration and pretrained weights are unavailable.
+
+## Sample
+
+Use an EMA checkpoint from training and a text file with one prompt per line.
 
 ```bash
-DRY_RUN=1 bash launch.sh
-DRY_RUN=1 bash evaluate.sh
-OMP_NUM_THREADS=2 TORCH_COMPILE_DISABLE=1 python -m unittest discover -s tests -v
-OMP_NUM_THREADS=4 python tests/verify_model.py
+python -m t2i.recursive.sample \
+  --checkpoint runs/r8/checkpoints/checkpoint_0500000.pt \
+  --prompts t2i/prompts.txt --output runs/samples --T 100 --cfg-scale 6
 ```
 
-The last command checks the full model’s initialization and compares batched
-predictions with individual predictions.
-
-</details>
-
-## Results
-
-On ImageNet 256 × 256, the seven-block R-DiT uses **72% fewer parameters**
-than the 28-block model at similar inference cost. Lower FID is better.
-
-| Model | Parameters | Inference TFLOPs | FID ↓ |
-| --- | ---: | ---: | ---: |
-| R-DiT, 7 shared blocks, adaptive R4 | 186M | 24.5 | 2.55 |
-| DiT, 28 blocks, one pass | 674M | 23.3 | 2.47 |
-
-[![Figure 1. Sampling takes more steps, model scaling adds layers, and recursion reuses layers. Panels (c) and (d) show one-layer R-DiT on ImageNet-256 and text-to-image benchmarks.](docs/figure-1.png)](docs/figure-1.png)
-
-**Figure 1.** Panel (a) shows three ways to increase inference compute. Panel (b)
-compares them on ImageNet. The **one-layer** experiments isolate the effect of recursion.
-
-- **(c) ImageNet 256 × 256.** At 80K updates, FID falls from 79.60 at one pass to
-  5.67 at 24 passes on average. The diamond marks a longer run with [self-guidance](#self-guidance).
-- **(d) Text-to-image.** At 580K updates, GenEval rises from 13.46 at one pass to
-  81.12 with adaptive R24. The recursive model uses more compute per update.
-
-## Train
-
-[Prepare the ImageNet training split](docs/imagenet.md#prepare-imagenet) with VA-VAE
-before launching a run. The default uses eight GPUs, seven shared blocks, adaptive
-R4 and 80,000 updates.
-
-```bash
-bash launch.sh
-```
-
-Setting `R` fixes the pass count. Add `DEPTH_MODE=adaptive` to vary it across
-denoising steps. Both one-layer examples below average eight passes at inference.
-
-```bash
-L=1 R=8 RESULTS_DIR=runs/l1-r8 bash launch.sh
-L=1 R=8 DEPTH_MODE=adaptive DEPTH_SPAN=4 RESULTS_DIR=runs/l1-adaptive-r8 bash launch.sh
-```
-
-See the [training guide](docs/imagenet.md#train) for batch sizes, checkpoints
-and resuming a run.
-
-## Evaluate
-
-[Install the evaluation dependencies](docs/imagenet.md#evaluate) once. The sampler
-reads L and R from the checkpoint and uses 49 Euler steps by default. Set `T`
-to change the step count.
-
-```bash
-bash evaluate.sh
-T=25 RESULTS_DIR=runs/l1-r8 bash evaluate.sh
-```
-
-Evaluation generates 50,000 images per guidance scale and saves FID, sFID,
-Inception Score, precision and recall in `metrics.json`.
-
-### Self-guidance
-
-[Self-guidance](docs/imagenet.md#self-guidance) compares the final two passes
-at the same flow time and class label. Try it with the R8 checkpoint above.
-
-```bash
-SELF_GUIDANCE=1 RESULTS_DIR=runs/l1-r8 bash evaluate.sh
-```
-
-The diamond in Figure 1(c) used a one-layer adaptive R16 model trained for
-1M updates. Its original weights are unavailable.
-
-## How recursion works
-
-At each denoising step, the [model](runtime/flow_model.py) passes its hidden state
-through the same L blocks R times at a fixed diffusion time. It makes a prediction
-after the last pass.
-
-The [adaptive schedule](runtime/recursion_schedule.py) gives later steps more
-passes. The [sampler](evaluation/budget_schedule.py) keeps the total at R × T per
-guidance branch. With the default R4 and 49 steps, it distributes 196 passes as follows.
-
-| Passes per prediction | 2 | 3 | 4 | 5 | 6 |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Number of predictions | 6 | 12 | 13 | 12 | 6 |
-
-[Model and training settings](docs/imagenet.md#default-model-training-and-sampling-settings)
+The sampler reads L and R from the checkpoint. Set `--T` for the number of
+diffusion steps (default 100). It writes PNGs and a manifest with the seed and schedule.
+The [example prompts](t2i/prompts.txt) follow the order of the four images above.
 
 ## Text-to-image
 
-Each column compares **one-layer B/16** models from Figure 1(d) with the same
+Each column compares **one-layer B/16** models from [Figure 1(d)](docs/figure-1.png) with the same
 prompt and initial noise. Both trained for 580,000 updates. Adaptive R24 uses
 more compute per update and averages 24 passes per sampling step.
 
@@ -210,4 +130,4 @@ R-DiT builds on [DiT](https://github.com/facebookresearch/DiT/tree/ed81ce2229091
 The ImageNet implementation uses [LightningDiT](https://github.com/hustvl/LightningDiT) and [VA-VAE](https://huggingface.co/hustvl/vavae-imagenet256-f16d32-dinov2).
 For text-to-image generation, we adapt the [MiniT2I](https://github.com/PeppaKing8/minit2i-jax) MMDiT backbone from [Looped-DiT](https://github.com/OpenSenseNova/Looped-DiT).
 
-[Citation](CITATION.cff) · [DiT license](LICENSE.txt) · [Component licenses](licenses/)
+[Citation](CITATION.cff) · [DiT license](LICENSE.txt) · [Component licenses](licenses/) · [Looped-DiT license](t2i/vendor/looped_dit/LICENSE)
