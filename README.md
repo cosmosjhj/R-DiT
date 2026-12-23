@@ -49,7 +49,7 @@ denoising steps. The diagram illustrates 1–4 passes.
 | Shared blocks (L) | 3 | 7 |
 | Passes per step (R) | Fixed at 4 | Adaptive, 2–6 (mean 4) |
 | Training objective | Noise prediction | Flow matching |
-| Sampler and steps (T) | DDIM, 250 steps | Euler, 49 steps |
+| Sampler and steps (T) | DDIM, 250 steps | Euler, 49 updates |
 
 ## Quick start
 
@@ -118,11 +118,14 @@ All three models trained on ImageNet 256 × 256 with **VA-VAE** for
 **80,000 optimizer updates** (approximately 64 epochs). At similar inference
 cost, R-DiT uses **72% fewer parameters** than the 28-block DiT.
 
-| Model | Sampling depth | Parameters | Inference TFLOPs | FID ↓ |
+| Model | Sampling grid points | Parameters | Inference TFLOPs | FID ↓ |
 | --- | ---: | ---: | ---: | ---: |
 | R-DiT, 7 shared blocks, adaptive R4 | 50 | 186M | 24.5 | 2.55 |
 | DiT, 28 blocks, one pass | 50 | 674M | 23.3 | 2.47 |
 | DiT, 7 blocks, one pass | 200 (4×) | 173M | 23.6 | 4.75 |
+
+For VA-VAE, the paper counts grid points and `T` counts Euler updates between them.
+The 50-point grid above corresponds to `T=49`.
 
 [![Figure 1. Sampling takes more steps, model scaling adds layers, and recursion reuses layers. Panels (c) and (d) show one-layer R-DiT on ImageNet-256 and text-to-image benchmarks.](docs/figure-1.png)](docs/figure-1.png)
 

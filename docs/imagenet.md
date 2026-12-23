@@ -97,8 +97,11 @@ python3.12 -m venv .venv-eval
 .venv-eval/bin/python -m pip install -r requirements-eval.txt
 ```
 
-VA-VAE also needs `assets/decoder.pt` from [extraction](#va-vae). Its default
-evaluation sweeps classifier-free guidance (CFG) scales 10, 15 and 20.
+VA-VAE also needs `assets/decoder.pt` from [extraction](#va-vae). Evaluation
+sweeps classifier-free guidance (CFG) scales 10, 15 and 20 by default.
+
+For VA-VAE, `T` counts Euler updates. The default grid has 50 points, including
+both endpoints, so `T=49` reproduces it. Setting `T=50` uses 51 grid points.
 
 ```bash
 CONFIG=vavae bash evaluate.sh
