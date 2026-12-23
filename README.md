@@ -114,13 +114,15 @@ predictions with individual predictions.
 
 ## Results
 
-On ImageNet 256 × 256, the seven-block R-DiT uses **72% fewer parameters**
-than the 28-block model at similar inference cost. Lower FID is better.
+All three models trained on ImageNet 256 × 256 with **VA-VAE** for
+**80,000 optimizer updates** (approximately 64 epochs). At similar inference
+cost, R-DiT uses **72% fewer parameters** than the 28-block DiT.
 
-| Model | Parameters | Inference TFLOPs | FID ↓ |
-| --- | ---: | ---: | ---: |
-| R-DiT, 7 shared blocks, adaptive R4 | 186M | 24.5 | 2.55 |
-| DiT, 28 blocks, one pass | 674M | 23.3 | 2.47 |
+| Model | Sampling depth | Parameters | Inference TFLOPs | FID ↓ |
+| --- | ---: | ---: | ---: | ---: |
+| R-DiT, 7 shared blocks, adaptive R4 | 50 | 186M | 24.5 | 2.55 |
+| DiT, 28 blocks, one pass | 50 | 674M | 23.3 | 2.47 |
+| DiT, 7 blocks, one pass | 200 (4×) | 173M | 23.6 | 4.75 |
 
 [![Figure 1. Sampling takes more steps, model scaling adds layers, and recursion reuses layers. Panels (c) and (d) show one-layer R-DiT on ImageNet-256 and text-to-image benchmarks.](docs/figure-1.png)](docs/figure-1.png)
 
