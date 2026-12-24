@@ -39,6 +39,15 @@ denoising steps. The diagram illustrates 1–4 passes.
 
 </details>
 
+<p align="center">
+  <a href="docs/figure-imagenet-comparison.png"><img width="100%" src="docs/figure-imagenet-comparison.png" alt="LightningDiT-XL on the top row and three-layer R-DiT on the bottom row generate matching ImageNet samples of a macaw, a church, strawberries, a sports car, a coral reef and a hot-air balloon."></a>
+</p>
+
+<p align="center">
+  <em>Selected ImageNet 256 × 256 samples · LightningDiT-XL (top) and <strong>three-layer R-DiT</strong> (bottom) · Adaptive R8</em><br>
+  Each column uses the same class and initial noise. Guidance settings differ by model.
+</p>
+
 ## ImageNet setups
 
 | ImageNet 256 × 256 | [SD-VAE](configs/sdvae.yaml) · Controlled experiments | [VA-VAE](configs/vavae.yaml) · Scaling experiments |
