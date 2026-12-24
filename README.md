@@ -44,8 +44,8 @@ denoising steps. The diagram illustrates 1–4 passes.
 </p>
 
 <p align="center">
-  <em>Selected ImageNet 256 × 256 samples · LightningDiT-XL (top) and <strong>three-layer R-DiT</strong> (bottom) · Adaptive R8</em><br>
-  Each column uses the same class and initial noise. Guidance settings differ by model.
+  <em>Selected ImageNet samples from LightningDiT-XL (top) and <strong>R-DiT</strong> (bottom).</em><br>
+  Each pair uses the same class label and initial noise, with guidance tuned separately for each model.
 </p>
 
 ## ImageNet setups
