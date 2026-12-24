@@ -44,8 +44,8 @@ denoising steps. The diagram illustrates 1–4 passes.
 </p>
 
 <p align="center">
-  <em>Selected ImageNet samples from LightningDiT-XL (top) and <strong>R-DiT</strong> (bottom).</em><br>
-  Each pair uses the same class label and initial noise, with guidance tuned separately for each model.
+  <strong>LightningDiT-XL</strong> (top, 28 layers, 675.3M parameters) · <strong>R-DiT</strong> (bottom, 3 shared layers, 90.8M parameters)<br>
+  <em>Each pair uses the same ImageNet class and initial noise, with guidance tuned per model.</em>
 </p>
 
 ## ImageNet setups
